@@ -56,7 +56,8 @@ export function createBuffer(
 }
 
 export function jsonDecodeObject(bytes: Uint8Array) {
-  const str = new TextDecoder().decode(bytes)
+  // Copied: browsers' TextDecoder rejects shared memory.
+  const str = new TextDecoder().decode(bytes.slice())
   try {
     return JSON.parse(str)
   } catch (cause) {

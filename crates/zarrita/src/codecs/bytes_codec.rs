@@ -32,8 +32,9 @@ impl BytesCodec {
         } else {
             elem_size
         };
+        let ordered = swap_size > 1 && !matches!(meta.data_type, crate::DataType::V2Bytes(_));
         Ok(Self {
-            swap: endian.is_some_and(|e| e != NATIVE) && swap_size > 1,
+            swap: endian.is_some_and(|e| e != NATIVE) && ordered,
             elem_size: swap_size,
             shape: meta.shape.clone(),
             stride: get_strides(&meta.shape, &c_order(meta.shape.len())),
@@ -84,5 +85,21 @@ impl ArrayToBytesCodec for BytesCodec {
         if self.swap {
             byteswap_inplace(bytes, self.elem_size);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_strings_are_never_swapped() {
+        let meta = ChunkMeta {
+            data_type: crate::DataType::V2Bytes(3),
+            shape: vec![2],
+        };
+        let codec = BytesCodec::new(Some(Endian::Big), &meta).unwrap();
+        let chunk = codec.decode(Bytes::from_static(b"abcdef")).unwrap();
+        assert_eq!(&chunk.data[..], b"abcdef");
     }
 }

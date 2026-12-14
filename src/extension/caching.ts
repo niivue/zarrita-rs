@@ -53,6 +53,8 @@ const defaultKeyFor: CacheKeyFor = (path, range) => {
  * and how each call is keyed, and the optional `cache` container decides
  * where the bytes live and how they're evicted.
  *
+ * Writes do not update the cache, so a key read before a `set` stays stale.
+ *
  * The two knobs are independent:
  *
  * - **Container (`cache`)**: any {@linkcode ByteCache}-compatible object.

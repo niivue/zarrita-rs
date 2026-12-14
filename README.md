@@ -59,21 +59,21 @@ Measured with esbuild code splitting (as Vite/webpack apps get), gzip -9:
 
 | What a page downloads | zarrita.js | zarrita-rs |
 |---|---:|---:|
-| Library core | 14.5 KB | 20.5 KB |
-| Reading blosc data | + 204 KB (numcodecs blosc) | + 105 KB (`zarrita.wasm`, all codecs) |
-| Reading zstd data | + 241 KB (numcodecs zstd) | + 105 KB |
-| Reading standalone-lz4 data (legacy) | + 16 KB | + 105 KB (`zarrita.wasm`, shared) |
+| Library core | 14.3 KB | 20.5 KB |
+| Reading blosc data | + 204 KB (numcodecs blosc) | + 108 KB (`zarrita.wasm`, all codecs) |
+| Reading zstd data | + 242 KB (numcodecs zstd) | + 108 KB |
+| Reading standalone-lz4 data (legacy) | + 16 KB | + 108 KB (`zarrita.wasm`, shared) |
 | Reading gzip/zlib data | + 0 (browser built-in) | + 0 by default (see `gzip` option) |
 | Uncompressed data | + 0 | + 0 (wasm is not loaded) |
 
-`zarrita.wasm` is 245 KB raw, 105 KB gzip, 89 KB brotli, and is fetched once
+`zarrita.wasm` is 251 KB raw, 108 KB gzip, 91 KB brotli, and is fetched once
 and shared by all workers. It contains decoders only (zstd, zlib-rs, lz4_flex,
 pure-Rust Blosc with SIMD unshuffle and partial-block decompression).
 By default (`gzip: "auto"`), arrays compressed only with gzip or zlib use the
 browser's built-in decoder, as zarrita.js does, unless `zarrita.wasm` is
 already loaded because another array needed it; then they decode in wasm
 workers for free. `gzip: "wasm"` always uses wasm (about 1.8x faster decoding
-for a 105 KB download); `gzip: "native"` never does.
+for a 108 KB download); `gzip: "native"` never does.
 zarrita.js's codec modules stay in the package as fallbacks and are only
 fetched if the JS path is used.
 
@@ -102,7 +102,7 @@ import * as zarr from "@niivue/zarrita-rs/inline";
 ```
 
 Same API, but the wasm module is embedded in the JavaScript as base64 (in a
-lazily imported chunk, about 139 KB gzip), there is no worker pool, the code
+lazily imported chunk, about 142 KB gzip), there is no worker pool, the code
 never refers to its own URL, and there is no numcodecs fallback. blosc, zstd and
 lz4 stages that cannot take the whole-pipeline fast path (compressed string arrays,
 sharding indexes) still decode in wasm; writing blosc/zstd/lz4 is not
@@ -156,21 +156,40 @@ from source and runs the tests against that build rather than diffing it.
 
 ## Status
 
-- All 764 zarrita.js 0.7.5 tests pass, plus 22 zarrita-rs tests (786 total).
+- All 764 zarrita.js 0.7.5 tests pass, plus 29 zarrita-rs tests (793 total).
 - Every fixture array, plus about 300 random slice/step/integer selections,
   reads identically to zarrita.js in all modes (main thread, workers, shared
   output on main thread and in workers).
 - The standalone numcodecs `lz4` codec decodes in wasm (lz4_flex), as does
   blosc's internal lz4.
 - Sharded arrays: inner chunks decode in wasm and, with shared output, are
-  written straight into the result. On a 256^3 int16 volume in 128^3 shards
-  of 32^3 blosc-zstd-bitshuffle chunks (Node, in memory, 2 cores), a full
-  read takes 96 ms (84 ms shared) vs 177 ms in zarrita.js; a 160^3 region 33
-  vs 63 ms; single planes 7-9 vs 10-16 ms.
+  written straight into the result.
+- On real sharded uint16 data with 128^3 blosc+zstd chunks, reads were 1.9-27x
+  faster than zarrita.js; see [Real data](#real-data).
 - Corrupt chunks (truncated, bad checksum) raise a `CodecPipelineError` whose
   cause says `corrupt chunk data`; a chunk that decodes to too few bytes raises
   a `RangeError`. Only codec options the core lacks (such as
   blosc+snappy) fall back to the JS codecs.
+
+### Real data
+
+Two levels of a human heart scan (the "HOA Human Heart" preset in
+`demo/index.html`, hosted on Hugging Face): uint16, 512^3 shards of 128^3
+blosc+zstd chunks with byte shuffle. Read from local copies in Node with default
+workers, median of 5 runs, 2026-12-14:
+
+| Read | zarrita.js (ms) | zarrita-rs (ms) | Speedup |
+|---|---:|---:|---:|
+| 924x615x682, full | 1108 | 242 | 4.6x |
+| 924x615x682, 160^3 region | 103 | 7.4 | 14x |
+| 924x615x682, Z plane | 110 | 4.1 | 27x |
+| 924x615x682, X plane | 204 | 13.3 | 15x |
+| 924x615x682, one 128^3 chunk | 5.6 | 3.0 | 1.9x |
+| 462x308x341, full | 153 | 29.6 | 5.2x |
+
+These times exclude the network, which can dominate remote reads. In
+Chromium 156, over local HTTP, 12 selections of the smaller level and of a uint8
+brain scan read 2.3-3.6x as fast as zarrita.js.
 
 ## Comparing with zarrita.js
 
@@ -197,10 +216,3 @@ the Rust side alone:
 cargo run --release -p zarrita-bench -- gen <dir>      # write the test stores
 cargo run --release -p zarrita-bench -- run <dir> [iters]
 ```
-
-On an Apple Silicon Mac (2026-11-10, 5 iterations) every checksum matched and
-zarrita-rs read 1.5-10.5x faster than zarrita.js on compressed data (gzip
-1.5-2.8x, zstd 6-8.6x, blosc-lz4 2.6-10.5x) and up to 9.4x faster on strided
-raw planes. Earlier runs in a 2 vCPU sandbox show that over a network with
-20 ms per request the two tie: request round trips dominate, not decoding.
-Rerun on your hardware before drawing conclusions.

@@ -35,18 +35,8 @@ export function createShardedChunkGetter(
   // The shard index is a uint64 array with shape [...indexShape, 2]
   // (offset, length) per inner chunk. Its on-disk size depends on the
   // index_codecs pipeline — e.g. crc32c appends 4 bytes — so we ask the
-  // pipeline once and reuse the size across shards.
+  // pipeline rather than hardcoding any constant.
   const rawIndexSize = 16 * indexShape.reduce((a, b) => a * b, 1)
-  let indexSizePromise: Promise<number> | undefined
-  const getIndexSize = () => {
-    if (!indexSizePromise) {
-      indexSizePromise = indexCodec.computeEncodedSize(rawIndexSize)
-      indexSizePromise.catch(() => {
-        indexSizePromise = undefined
-      })
-    }
-    return indexSizePromise
-  }
 
   const resolved = new Map<string, Chunk<'uint64'> | null>()
   const inflight = new Map<string, InflightEntry<Chunk<'uint64'> | null>>()
@@ -67,7 +57,7 @@ export function createShardedChunkGetter(
           shardPath,
           options?.signal,
           async (signal) => {
-            const indexSize = await getIndexSize()
+            const indexSize = await indexCodec.computeEncodedSize(rawIndexSize)
             const range = indexAtStart
               ? { offset: 0, length: indexSize }
               : { suffixLength: indexSize }

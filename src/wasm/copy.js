@@ -66,7 +66,7 @@ export function planCopy(destStride, srcStride, projections) {
 const VIEWS = { 1: Uint8Array, 2: Uint16Array, 4: Uint32Array }
 // Below this contiguous row size (bytes), a 4x-unrolled Uint32Array loop beats
 // TypedArray.subarray() + TypedArray.set() on both V8 and JSC by 1.5-3.2x.
-const MIN_SET_BYTES = 1024
+const MAX_U32_ROW_BYTES = 1024
 
 function copyU32Row(d32, dp, s32, sp, n32) {
   const end4 = n32 & ~3
@@ -134,7 +134,7 @@ export function runCopy(
   if (
     innerContiguous &&
     rowBytes >= 16 &&
-    rowBytes < MIN_SET_BYTES &&
+    rowBytes < MAX_U32_ROW_BYTES &&
     destByteOffset % 4 === 0 &&
     srcByteOffset % 4 === 0 &&
     (doff * elemSize) % 4 === 0 &&
@@ -245,7 +245,10 @@ export function runCopy(
   const si = ssteps[n - 1] * f
   const contiguous = di === f && si === f
   const runWords = inner * f
-  const useSet = contiguous && rowBytes >= MIN_SET_BYTES
+  // Rows the u32 loop can't take (unaligned): set() wins from about 50 words,
+  // or 80-130 when the output is a SharedArrayBuffer.
+  const minSetWords = destBuf instanceof ArrayBuffer ? 64 : 128
+  const useSet = contiguous && runWords >= minSetWords
   let outer = 1
   for (let i = 0; i < n - 1; i++) outer *= lens[i]
   const idx = n > 1 ? new Array(n - 1).fill(0) : []

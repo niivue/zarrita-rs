@@ -5,12 +5,10 @@
  */
 
 function isArrayBufferLike(x: unknown): x is ArrayBufferLike {
-  // zarrita-rs: guard the SharedArrayBuffer check; the global is undefined
-  // in browsers without cross-origin isolation.
-  return (
-    x instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer !== 'undefined' && x instanceof SharedArrayBuffer)
-  )
+  // zarrita-rs: by tag, since `instanceof` misses buffers from another realm
+  // (an iframe) and SharedArrayBuffer may be undefined.
+  const tag = Object.prototype.toString.call(x)
+  return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]'
 }
 
 /**
@@ -158,8 +156,10 @@ export class ByteStringArray<
       this.byteOffset + this.chars * idx,
       this.chars,
     )
+    // Browsers' TextDecoder rejects shared memory: copy unless it is ordinary.
+    const bytes = this.buffer instanceof ArrayBuffer ? view : view.slice()
     // biome-ignore lint/suspicious/noControlCharactersInRegex: necessary for null byte removal
-    return new TextDecoder().decode(view).replace(/\x00/g, '')
+    return new TextDecoder().decode(bytes).replace(/\x00/g, '')
   }
 
   set(idx: number, value: string): void {

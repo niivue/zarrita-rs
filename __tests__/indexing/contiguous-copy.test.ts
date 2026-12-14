@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 
 import * as zarr from '../../src/index.js'
@@ -140,6 +141,35 @@ describe('contiguous copy, writing', () => {
     expect(res.data).toStrictEqual(
       new Int32Array([0, 1, 2, 100, 101, 102, 6, 7, 8, 9, 10, 11]),
     )
+  })
+})
+
+// An uncompressed chunk from a Map store is a view of the stored bytes.
+describe('writing a view of the stored chunk', () => {
+  it('across two chunks', async () => {
+    const arr = await filled([8], [4])
+    const { data } = await arr.getChunk([0])
+    await zarr.set(arr, [zarr.slice(2, 6)], { data, shape: [4], stride: [1] })
+    const res = await zarr.get(arr, null)
+    expect(res.data).toStrictEqual(new Int32Array([0, 1, 0, 1, 2, 3, 6, 7]))
+  })
+
+  it('strided, through another wrapper of shared memory', async () => {
+    // As when an iframe's buffer arrives by postMessage: neither `===` nor
+    // `instanceof SharedArrayBuffer` can tell that the two overlap.
+    const buffer = runInNewContext('new SharedArrayBuffer(28)')
+    const arr = await filled([7], [7])
+    const shared = new Int32Array(buffer)
+    shared.set([0, 1, 2, 3, 4, 5, 6])
+    await arr.store.set('/a/c/0', new Uint8Array(shared.buffer))
+    const data = new Int32Array(structuredClone(shared.buffer), 0, 3)
+    await zarr.set(arr, [zarr.slice(2, 7, 2)], {
+      data,
+      shape: [3],
+      stride: [1],
+    })
+    const res = await zarr.get(arr, null)
+    expect(res.data).toStrictEqual(new Int32Array([0, 1, 0, 3, 1, 5, 2]))
   })
 })
 
