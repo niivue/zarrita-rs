@@ -1,15 +1,20 @@
 use crate::{AbsolutePath, Bytes, RangeQuery, Readable, Result, StoreError};
 use reqwest::{Client, StatusCode, header};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
 /// Read-only HTTP store. Port of `@zarrita/storage/fetch`.
 ///
 /// 404 maps to `Ok(None)`, 200/206 to bytes, anything else to an error.
+/// Uses `Range: bytes=-N` for suffix reads by default, falling back to
+/// `HEAD` + `GET` if the server rejects suffix ranges (400/416/501).
 #[derive(Debug, Clone)]
 pub struct FetchStore {
     base: Url,
     client: Client,
-    use_suffix_request: bool,
+    use_suffix_request: Arc<AtomicBool>,
+    auto_fallback: bool,
 }
 
 impl FetchStore {
@@ -27,13 +32,15 @@ impl FetchStore {
         Ok(Self {
             base,
             client,
-            use_suffix_request: false,
+            use_suffix_request: Arc::new(AtomicBool::new(true)),
+            auto_fallback: true,
         })
     }
 
     /// Send `Range: bytes=-N` for suffix requests instead of a HEAD + range request.
     pub fn use_suffix_request(mut self, yes: bool) -> Self {
-        self.use_suffix_request = yes;
+        self.use_suffix_request = Arc::new(AtomicBool::new(yes));
+        self.auto_fallback = false;
         self
     }
 
@@ -63,6 +70,20 @@ impl FetchStore {
     }
 }
 
+/// Slice trailing `suffix_length` bytes when a server responds with 200 OK
+/// (full object) to a suffix range request.
+fn slice_suffix(bytes: Option<Bytes>, suffix_length: u64) -> Option<Bytes> {
+    bytes.map(|b| {
+        let keep = usize::try_from(suffix_length).unwrap_or(usize::MAX);
+        if b.len() > keep {
+            // Copy, so a cached shard index does not pin the whole response body.
+            Bytes::copy_from_slice(&b[b.len() - keep..])
+        } else {
+            b
+        }
+    })
+}
+
 impl Readable for FetchStore {
     async fn get(&self, key: &AbsolutePath) -> Result<Option<Bytes>> {
         self.send(self.client.get(self.resolve(key)?)).await
@@ -70,33 +91,95 @@ impl Readable for FetchStore {
 
     async fn get_range(&self, key: &AbsolutePath, range: RangeQuery) -> Result<Option<Bytes>> {
         let url = self.resolve(key)?;
-        let header_value = match range {
+        match range {
             RangeQuery::Range { offset, length } => {
-                format!("bytes={}-{}", offset, offset + length - 1)
-            }
-            RangeQuery::Suffix { suffix_length } if self.use_suffix_request => {
-                format!("bytes=-{suffix_length}")
+                if length == 0 {
+                    return self.head_empty(&url).await;
+                }
+                let end = offset
+                    .checked_add(length - 1)
+                    .ok_or_else(|| StoreError::Other("range overflow".into()))?;
+                self.send(
+                    self.client
+                        .get(url)
+                        .header(header::RANGE, format!("bytes={offset}-{end}")),
+                )
+                .await
             }
             RangeQuery::Suffix { suffix_length } => {
-                let head = self
-                    .client
-                    .head(url.clone())
-                    .send()
-                    .await
-                    .map_err(|e| StoreError::Other(e.to_string()))?;
-                if head.status() == StatusCode::NOT_FOUND {
-                    return Ok(None);
+                if suffix_length == 0 {
+                    return self.head_empty(&url).await;
                 }
-                let len = head
-                    .headers()
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .ok_or_else(|| StoreError::Other("missing Content-Length".into()))?;
-                let start = len.saturating_sub(suffix_length);
-                format!("bytes={}-{}", start, len - 1)
+                if self.use_suffix_request.load(Ordering::Relaxed) {
+                    let res = self
+                        .send(
+                            self.client
+                                .get(url.clone())
+                                .header(header::RANGE, format!("bytes=-{suffix_length}")),
+                        )
+                        .await;
+                    match res {
+                        Ok(bytes) => Ok(slice_suffix(bytes, suffix_length)),
+                        Err(StoreError::HttpStatus(400 | 416 | 501)) if self.auto_fallback => {
+                            let bytes = self.head_suffix_get(&url, suffix_length).await?;
+                            self.use_suffix_request.store(false, Ordering::Relaxed);
+                            Ok(bytes)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.head_suffix_get(&url, suffix_length).await
+                }
             }
-        };
-        self.send(self.client.get(url).header(header::RANGE, header_value))
+        }
+    }
+}
+
+impl FetchStore {
+    /// Zero-length read: still report a missing key as `None`.
+    async fn head_empty(&self, url: &Url) -> Result<Option<Bytes>> {
+        let head = self
+            .client
+            .head(url.clone())
+            .send()
             .await
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        match head.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(Bytes::new())),
+            s => Err(StoreError::HttpStatus(s.as_u16())),
+        }
+    }
+
+    async fn head_suffix_get(&self, url: &Url, suffix_length: u64) -> Result<Option<Bytes>> {
+        let head = self
+            .client
+            .head(url.clone())
+            .send()
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        if head.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !head.status().is_success() {
+            return Err(StoreError::HttpStatus(head.status().as_u16()));
+        }
+        let len = head
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .ok_or_else(|| StoreError::Other("missing Content-Length".into()))?;
+        if len == 0 {
+            return Ok(Some(Bytes::new()));
+        }
+        let start = len.saturating_sub(suffix_length);
+        let bytes = self
+            .send(
+                self.client
+                    .get(url.clone())
+                    .header(header::RANGE, format!("bytes={}-{}", start, len - 1)),
+            )
+            .await?;
+        Ok(slice_suffix(bytes, suffix_length))
     }
 }

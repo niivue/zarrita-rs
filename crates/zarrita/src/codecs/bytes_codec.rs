@@ -63,6 +63,7 @@ impl BytesCodec {
 }
 
 impl ArrayToBytesCodec for BytesCodec {
+    #[cfg(feature = "encode")]
     fn encode(&self, chunk: RawChunk) -> Result<Bytes> {
         Ok(self.maybe_swap(chunk.data))
     }
@@ -73,5 +74,15 @@ impl ArrayToBytesCodec for BytesCodec {
             shape: self.shape.clone(),
             stride: self.stride.clone(),
         })
+    }
+
+    fn fixed_layout(&self) -> Option<(usize, &[usize], &[usize])> {
+        Some((self.elem_size, &self.shape, &self.stride))
+    }
+
+    fn decode_inplace(&self, bytes: &mut [u8]) {
+        if self.swap {
+            byteswap_inplace(bytes, self.elem_size);
+        }
     }
 }

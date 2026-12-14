@@ -120,9 +120,11 @@ async function openV2<Store extends Readable>(
 ) {
   const loc = 'store' in location ? location : new Location(location)
   const { signal } = options
-  let attrs = {}
-  if (options.attrs ?? true) attrs = await loadAttrs(loc, signal)
   signal?.throwIfAborted()
+  // Started here and awaited alongside the metadata, to save a round trip.
+  const attrs =
+    (options.attrs ?? true) ? loadAttrs(loc, signal) : Promise.resolve({})
+  attrs.catch(() => {}) // a synchronous store throw would leave it unhandled
   if (options.kind === 'array') return openArrayV2(loc, attrs, signal)
   if (options.kind === 'group') return openGroupV2(loc, attrs, signal)
   return openArrayV2(loc, attrs, signal).catch((err) => {
@@ -133,11 +135,15 @@ async function openV2<Store extends Readable>(
 
 async function openArrayV2<Store extends Readable>(
   location: Location<Store>,
-  attrs: Attributes,
+  attrsPromise: Promise<Attributes>,
   signal?: AbortSignal,
 ) {
   const { path } = location.resolve('.zarray')
-  const meta = await location.store.get(path, { signal })
+  const [attrs, meta] = await Promise.all([
+    attrsPromise,
+    location.store.get(path, { signal }),
+  ])
+  signal?.throwIfAborted()
   if (!meta) {
     throw new NotFoundError('v2 array', { path })
   }
@@ -153,11 +159,15 @@ async function openArrayV2<Store extends Readable>(
 
 async function openGroupV2<Store extends Readable>(
   location: Location<Store>,
-  attrs: Attributes,
+  attrsPromise: Promise<Attributes>,
   signal?: AbortSignal,
 ) {
   const { path } = location.resolve('.zgroup')
-  const meta = await location.store.get(path, { signal })
+  const [attrs, meta] = await Promise.all([
+    attrsPromise,
+    location.store.get(path, { signal }),
+  ])
+  signal?.throwIfAborted()
   if (!meta) {
     throw new NotFoundError('v2 group', { path })
   }

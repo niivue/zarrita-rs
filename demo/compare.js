@@ -8,10 +8,19 @@ import * as zw from '../dist/index.js'
 const $ = (id) => /** @type {HTMLInputElement} */ (document.getElementById(id))
 const median = (v) => [...v].sort((a, b) => a - b)[Math.floor(v.length / 2)]
 
-function selection(shape, kind) {
+function selection(zarr, shape, chunks, kind) {
   const n = shape.length
   const mid = (i) => Math.floor(shape[i] / 2)
   if (kind === 'full') return null
+  if (kind === 'halo-brick') {
+    return shape.map((d, i) => {
+      if (i < n - 3) return mid(i)
+      const c = chunks[i] ?? 128
+      const start = Math.max(0, Math.min(d - 1, c - 3))
+      const stop = Math.min(d, start + Math.min(c + 6, 134))
+      return zarr.slice(start, stop)
+    })
+  }
   if (kind === 'plane-z')
     return shape.map((_, i) => (i < n - 2 ? mid(i) : null))
   // plane-x: middle of leading dims and of the last axis
@@ -25,7 +34,7 @@ async function timeImpl(label, zarr, url, path, kind, iters, shared) {
   const node = await zarr.open(zarr.root(store).resolve(path), {
     kind: 'array',
   })
-  const sel = selection(node.shape, kind)
+  const sel = selection(zarr, node.shape, node.chunks, kind)
   const times = []
   let checksum = 0
   let shape
@@ -93,4 +102,9 @@ function render(rows) {
     '</table>'
 }
 
+$('preset').onchange = () => {
+  const [url, path] = $('preset').value.split('|')
+  $('url').value = url
+  $('path').value = path
+}
 $('run').onclick = run

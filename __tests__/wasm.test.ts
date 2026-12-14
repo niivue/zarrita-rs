@@ -5,6 +5,7 @@ import * as url from 'node:url'
 import FileSystemStore from '@zarrita/storage/fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as zarr from '../src/index.js'
+import { Decoder } from '../src/wasm/core.js'
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url))
 const roots = ['v2', 'v3'].map((v) =>
@@ -364,6 +365,42 @@ describe('wasm decode path', () => {
         )
       }
     }
+  })
+
+  it('keeps scalar strides empty when a decoder is shared with other arrays', async () => {
+    const decoder = await Decoder.create()
+    const spec = (chunk_shape: number[]) =>
+      JSON.stringify({
+        data_type: 'uint8',
+        chunk_shape,
+        codecs: [{ name: 'bytes' }, { name: 'numcodecs.lz4' }],
+      })
+    // numcodecs lz4: u32 decoded size, then one literal-only block of n zeros.
+    const lz4Zeros = (n: number) =>
+      new Uint8Array([n, 0, 0, 0, n << 4, ...new Uint8Array(n)])
+    decoder.decode(spec([]), lz4Zeros(1))
+    decoder.decode(spec([2, 3]), lz4Zeros(6))
+    expect(decoder.decode(spec([]), lz4Zeros(1)).stride).toEqual([])
+  })
+
+  it('keeps decoding after a blosc header claims a 4 GiB chunk', async () => {
+    const decoder = await Decoder.create()
+    const spec = (name: string) =>
+      JSON.stringify({
+        data_type: 'uint8',
+        chunk_shape: [1],
+        codecs: [{ name: 'bytes' }, { name }],
+      })
+    const bad = new Uint8Array(64)
+    bad.set([2, 1, 0x21, 4])
+    const header = new DataView(bad.buffer)
+    header.setUint32(4, 0xffffffff, true) // nbytes
+    header.setUint32(8, 4096, true) // blocksize
+    header.setUint32(12, 64, true) // cbytes
+    expect(() => decoder.decode(spec('blosc'), bad)).toThrow('blosc')
+    const lz4One = new Uint8Array([1, 0, 0, 0, 0x10, 7])
+    const { buffer } = decoder.decode(spec('numcodecs.lz4'), lz4One)
+    expect([...new Uint8Array(buffer)]).toEqual([7])
   })
 
   it('decodes chunks handed over as views into larger buffers', async () => {

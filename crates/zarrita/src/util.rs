@@ -205,9 +205,30 @@ pub fn fill_value_bytes(dtype: &DataType, v: &Value) -> Result<Vec<u8>> {
 
 /// Swap the byte order of each `elem_size`-byte element in place (TS `byteswapInplace`).
 pub fn byteswap_inplace(buf: &mut [u8], elem_size: usize) {
-    if elem_size > 1 {
-        for chunk in buf.chunks_exact_mut(elem_size) {
-            chunk.reverse();
+    match elem_size {
+        0 | 1 => {}
+        2 => {
+            for c in buf.chunks_exact_mut(2) {
+                c.swap(0, 1);
+            }
+        }
+        4 => {
+            for c in buf.chunks_exact_mut(4) {
+                let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]).swap_bytes();
+                c.copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        8 => {
+            for c in buf.chunks_exact_mut(8) {
+                let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                    .swap_bytes();
+                c.copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        _ => {
+            for chunk in buf.chunks_exact_mut(elem_size) {
+                chunk.reverse();
+            }
         }
     }
 }

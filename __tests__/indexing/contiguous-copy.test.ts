@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import * as zarr from '../../src/index.js'
+import { planCopy, runCopy } from '../../src/wasm/copy.js'
 import { chunk, filled } from '../helpers.js'
 
 /**
@@ -139,5 +140,25 @@ describe('contiguous copy, writing', () => {
     expect(res.data).toStrictEqual(
       new Int32Array([0, 1, 2, 100, 101, 102, 6, 7, 8, 9, 10, 11]),
     )
+  })
+})
+
+describe('runCopy bounds validation', () => {
+  it('rejects truncated source buffers on point and slice copies', () => {
+    const dest = new ArrayBuffer(16)
+    const src = new ArrayBuffer(64)
+    const pointPlan = planCopy(
+      [],
+      [4, 1],
+      [
+        { from: 2, to: null },
+        { from: 1, to: null },
+      ],
+    )
+    // Element 9 of 4-byte dtype needs 40 bytes, not 16.
+    expect(() => runCopy(dest, 0, src, 0, 16, 4, pointPlan)).toThrow(RangeError)
+
+    const slicePlan = planCopy([1], [1], [{ from: [0, 4, 1], to: [0, 4, 1] }])
+    expect(() => runCopy(dest, 0, src, 0, 12, 4, slicePlan)).toThrow(RangeError)
   })
 })

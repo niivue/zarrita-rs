@@ -1,4 +1,5 @@
 import type { AbsolutePath, RangeQuery } from '@zarrita/storage'
+import { dedupeInflight, type InflightEntry } from '../util.js'
 import { defineStoreExtension } from './define.js'
 
 /**
@@ -93,13 +94,27 @@ export const withByteCaching = defineStoreExtension(
     const cache = opts.cache ?? new Map<string, Uint8Array | undefined>()
     const keyFor = opts.keyFor ?? defaultKeyFor
     const innerGetRange = inner.getRange?.bind(inner)
+    const inflight = new Map<string, InflightEntry<Uint8Array | undefined>>()
+
+    function fetchCached(
+      k: string,
+      signal: AbortSignal | undefined,
+      run: (innerSignal: AbortSignal) => Promise<Uint8Array | undefined>,
+    ): Promise<Uint8Array | undefined> {
+      if (signal?.aborted) return Promise.reject(signal.reason)
+      if (cache.has(k)) return Promise.resolve(cache.get(k))
+      return dedupeInflight(inflight, k, signal, run, (value) =>
+        cache.set(k, value),
+      )
+    }
+
     return {
       async get(path, options) {
         const k = keyFor(path)
-        if (k !== undefined && cache.has(k)) return cache.get(k)
-        const value = await inner.get(path, options)
-        if (k !== undefined) cache.set(k, value)
-        return value
+        if (k === undefined) return inner.get(path, options)
+        return fetchCached(k, options?.signal, async (signal) =>
+          inner.get(path, options ? { ...options, signal } : { signal }),
+        )
       },
       // Only install the getRange override when the inner store actually
       // supports it; otherwise the Proxy delegates the missing method
@@ -107,10 +122,14 @@ export const withByteCaching = defineStoreExtension(
       ...(innerGetRange && {
         async getRange(path, range, options) {
           const k = keyFor(path, range)
-          if (k !== undefined && cache.has(k)) return cache.get(k)
-          const value = await innerGetRange(path, range, options)
-          if (k !== undefined) cache.set(k, value)
-          return value
+          if (k === undefined) return innerGetRange(path, range, options)
+          return fetchCached(k, options?.signal, async (signal) =>
+            innerGetRange(
+              path,
+              range,
+              options ? { ...options, signal } : { signal },
+            ),
+          )
         },
       }),
     }

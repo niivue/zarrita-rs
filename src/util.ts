@@ -65,10 +65,31 @@ export function jsonDecodeObject(bytes: Uint8Array) {
 }
 
 export function byteswapInplace(view: Uint8Array, bytesPerElement: number) {
+  const len = view.length
+  if (bytesPerElement === 2 && (view.byteOffset & 1) === 0 && (len & 1) === 0) {
+    const u16 = new Uint16Array(view.buffer, view.byteOffset, len / 2)
+    for (let i = 0; i < u16.length; i++) {
+      const v = u16[i]
+      u16[i] = ((v & 0xff) << 8) | (v >>> 8)
+    }
+    return
+  }
+  if (bytesPerElement === 4 && (view.byteOffset & 3) === 0 && (len & 3) === 0) {
+    const u32 = new Uint32Array(view.buffer, view.byteOffset, len / 4)
+    for (let i = 0; i < u32.length; i++) {
+      const v = u32[i]
+      u32[i] =
+        ((v & 0xff) << 24) |
+        ((v & 0xff00) << 8) |
+        ((v >>> 8) & 0xff00) |
+        (v >>> 24)
+    }
+    return
+  }
   const numFlips = bytesPerElement / 2
   const endByteIndex = bytesPerElement - 1
   let t = 0
-  for (let i = 0; i < view.length; i += bytesPerElement) {
+  for (let i = 0; i < len; i += bytesPerElement) {
     for (let j = 0; j < numFlips; j += 1) {
       t = view[i + j]
       view[i + j] = view[i + endByteIndex - j]
@@ -153,6 +174,11 @@ export function createChunkKeyEncoder({
   name,
   configuration,
 }: ArrayMetadata['chunk_key_encoding']): (chunkCoords: number[]) => string {
+  // Untrusted metadata: any other separator (e.g. "/../") could leave the store.
+  const given = configuration?.separator ?? '/'
+  if (given !== '/' && given !== '.') {
+    throw new InvalidMetadataError(`Invalid chunk key separator: ${given}`)
+  }
   if (name === 'default') {
     const separator = configuration?.separator ?? '/'
     return (chunkCoords) => ['c', ...chunkCoords].join(separator)
@@ -398,6 +424,7 @@ export type ShardingCodecMetadata = {
     chunk_shape: number[]
     codecs: CodecMetadata[]
     index_codecs: CodecMetadata[]
+    index_location?: 'start' | 'end'
   }
 }
 
@@ -467,6 +494,15 @@ type ErrorConstructor = new (...args: any[]) => Error
  * @param errors - Expected error type(s)
  * @throws The original error if it doesn't match expected type(s)
  */
+export function rethrowUnless<E extends ReadonlyArray<ErrorConstructor>>(
+  error: unknown,
+  ...errors: E
+): asserts error is InstanceType<E[number]> {
+  if (!errors.some((ErrorClass) => error instanceof ErrorClass)) {
+    throw error
+  }
+}
+
 /**
  * Merge a first-class `signal` with the deprecated `opts.signal` shim.
  * If both are set, the signals are combined via `AbortSignal.any` so that
@@ -482,13 +518,61 @@ export function resolveSignal(opts: {
   return a ?? b
 }
 
-export function rethrowUnless<E extends ReadonlyArray<ErrorConstructor>>(
-  error: unknown,
-  ...errors: E
-): asserts error is InstanceType<E[number]> {
-  if (!errors.some((ErrorClass) => error instanceof ErrorClass)) {
-    throw error
+export interface InflightEntry<T> {
+  promise: Promise<T>
+  ctl: AbortController
+  waiters: number
+}
+
+/**
+ * Deduplicate concurrent async loads by `key` with per-caller abort isolation.
+ * The inner request only aborts once every active waiter has aborted, and an
+ * aborted entry is removed synchronously so an immediate retry starts fresh.
+ * Callers must reject an already-aborted `signal` first.
+ */
+export function dedupeInflight<T>(
+  inflight: Map<string, InflightEntry<T>>,
+  key: string,
+  signal: AbortSignal | undefined,
+  start: (innerSignal: AbortSignal) => Promise<T>,
+  onResolve?: (value: T) => void,
+): Promise<T> {
+  let entry = inflight.get(key)
+  if (!entry) {
+    const ctl = new AbortController()
+    const created: InflightEntry<T> = {
+      promise: undefined as unknown as Promise<T>,
+      ctl,
+      waiters: 0,
+    }
+    created.promise = start(ctl.signal)
+      .then((value) => {
+        if (inflight.get(key) === created) onResolve?.(value)
+        return value
+      })
+      .finally(() => {
+        if (inflight.get(key) === created) inflight.delete(key)
+      })
+    // Prevent unhandled rejection when every waiter aborts before settlement.
+    created.promise.catch(() => {})
+    entry = created
+    inflight.set(key, entry)
   }
+  const active = entry
+  active.waiters++
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      if (--active.waiters === 0) {
+        if (inflight.get(key) === active) inflight.delete(key)
+        active.ctl.abort(signal?.reason)
+      }
+      reject(signal?.reason)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    active.promise
+      .then(resolve, reject)
+      .finally(() => signal?.removeEventListener('abort', onAbort))
+  })
 }
 
 /**

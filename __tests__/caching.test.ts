@@ -166,4 +166,58 @@ describe('withByteCaching', () => {
       expect(inner2.get).not.toHaveBeenCalled()
     })
   })
+
+  describe('in-flight deduplication', () => {
+    it('deduplicates concurrent misses and isolates per-caller aborts', async () => {
+      let release!: (v: Uint8Array) => void
+      const inner = {
+        get: vi.fn((_key: AbsolutePath) => {
+          return new Promise<Uint8Array | undefined>((resolve) => {
+            release = resolve
+          })
+        }),
+      }
+      const store = withByteCaching(inner)
+      const a = new AbortController()
+      const b = new AbortController()
+      const p1 = store.get('/k', { signal: a.signal })
+      const p2 = store.get('/k', { signal: b.signal })
+      expect(inner.get).toHaveBeenCalledOnce()
+
+      a.abort(new Error('cancel a'))
+      await expect(p1).rejects.toThrow('cancel a')
+
+      const payload = new Uint8Array([9, 8, 7])
+      release(payload)
+      expect(await p2).toBe(payload)
+    })
+
+    it('aborts the inner fetch with its last waiter, and an immediate retry starts fresh', async () => {
+      const signals: Array<AbortSignal | undefined> = []
+      const payload = new Uint8Array([4, 5, 6])
+      const inner = {
+        get: vi.fn((_key: AbsolutePath, opts?: { signal?: AbortSignal }) => {
+          signals.push(opts?.signal)
+          if (signals.length === 1)
+            return new Promise<Uint8Array | undefined>(() => {})
+          return Promise.resolve<Uint8Array | undefined>(payload)
+        }),
+      }
+      const store = withByteCaching(inner)
+      const a = new AbortController()
+      const b = new AbortController()
+      const p1 = store.get('/k', { signal: a.signal })
+      const p2 = store.get('/k', { signal: b.signal })
+      a.abort(new Error('cancel a'))
+      expect(signals[0]?.aborted).toBe(false)
+      b.abort(new Error('cancel b'))
+      expect(signals[0]?.aborted).toBe(true)
+      // Synchronous re-request before any microtask runs must not attach to the aborted entry.
+      const p3 = store.get('/k')
+      await expect(p1).rejects.toThrow('cancel a')
+      await expect(p2).rejects.toThrow('cancel b')
+      expect(await p3).toBe(payload)
+      expect(inner.get).toHaveBeenCalledTimes(2)
+    })
+  })
 })

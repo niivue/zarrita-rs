@@ -11,6 +11,12 @@ export declare class Decoder {
     bytes: Uint8Array,
   ): { buffer: ArrayBuffer; stride: number[] }
   decodeInto(spec: string, bytes: Uint8Array, target: DecodeTarget): void
+  decodeProjected(
+    spec: string,
+    bytes: Uint8Array,
+    elemSize: number,
+    mapping: DecodeTarget['mapping'],
+  ): { buffer: ArrayBuffer; stride: number[] }
 }
 export interface DecodeTarget {
   buffer: ArrayBufferLike

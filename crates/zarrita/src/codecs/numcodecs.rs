@@ -36,6 +36,17 @@ pub struct BloscCodec {
 }
 
 impl BloscCodec {
+    /// Decoder-only instance (blosc reads compression params from the chunk header).
+    pub fn new_decoder() -> Self {
+        Self {
+            cname: CString::new("lz4").unwrap(),
+            clevel: 5,
+            shuffle: 1,
+            typesize: 1,
+            blocksize: 0,
+        }
+    }
+
     pub fn from_config(c: &CodecConfig, meta: &ChunkMeta) -> Result<Self> {
         let cname = c.get("cname").and_then(Value::as_str).unwrap_or("lz4");
         // v2 (numcodecs): shuffle is -1/0/1/2. v3: "noshuffle" | "shuffle" | "bitshuffle".
@@ -92,14 +103,7 @@ impl BytesToBytesCodec for BloscCodec {
         Ok(out.into())
     }
 
-    #[cfg(all(feature = "native-blosc", not(feature = "encode")))]
-    fn encode(&self, _b: Bytes) -> Result<Bytes> {
-        Err(Error::Unsupported(
-            "encoding requires the `encode` feature".into(),
-        ))
-    }
-
-    #[cfg(not(feature = "native-blosc"))]
+    #[cfg(all(not(feature = "native-blosc"), feature = "encode"))]
     fn encode(&self, _b: Bytes) -> Result<Bytes> {
         let _ = (
             &self.cname,
@@ -143,6 +147,25 @@ impl BytesToBytesCodec for BloscCodec {
     fn decode(&self, b: Bytes) -> Result<Bytes> {
         Ok(super::blosc_rs::decompress(&b)?.into())
     }
+
+    fn decode_range_into(
+        &self,
+        src: &[u8],
+        byte_start: usize,
+        byte_end: usize,
+        align: usize,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(usize, usize)>> {
+        // On native with c-blosc, use blosc_rs for partial ranges (skipping
+        // untouched blocks) and c-blosc when decoding the whole chunk.
+        #[cfg(feature = "native-blosc")]
+        if byte_start == 0 && byte_end == usize::MAX {
+            return None;
+        }
+        Some(super::blosc_rs::decompress_range_into(
+            src, byte_start, byte_end, align, out,
+        ))
+    }
 }
 
 // ---------------------------------------------------------------- shuffle
@@ -152,6 +175,10 @@ pub struct ShuffleCodec {
 }
 
 impl ShuffleCodec {
+    pub fn new(elem: usize) -> Self {
+        Self { elem: elem.max(1) }
+    }
+
     pub fn from_config(c: &CodecConfig, meta: &ChunkMeta) -> Self {
         let elem = meta
             .data_type
@@ -163,6 +190,7 @@ impl ShuffleCodec {
 }
 
 impl BytesToBytesCodec for ShuffleCodec {
+    #[cfg(feature = "encode")]
     fn encode(&self, b: Bytes) -> Result<Bytes> {
         let n = b.len() / self.elem;
         let mut out = vec![0u8; b.len()];
@@ -174,13 +202,8 @@ impl BytesToBytesCodec for ShuffleCodec {
         Ok(out.into())
     }
     fn decode(&self, b: Bytes) -> Result<Bytes> {
-        let n = b.len() / self.elem;
         let mut out = vec![0u8; b.len()];
-        for byte in 0..self.elem {
-            for i in 0..n {
-                out[i * self.elem + byte] = b[byte * n + i];
-            }
-        }
+        super::blosc_rs::unshuffle(self.elem, &b, &mut out);
         Ok(out.into())
     }
 }
@@ -260,6 +283,7 @@ impl DeltaCodec {
 }
 
 impl ArrayToArrayCodec for DeltaCodec {
+    #[cfg(feature = "encode")]
     fn encode(&self, chunk: RawChunk) -> Result<RawChunk> {
         self.apply(chunk, false)
     }

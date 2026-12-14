@@ -16,5 +16,4 @@ pcodec = ["zarrita/pcodec"]
 
 [dependencies]
 zarrita = { path = "../zarrita", default-features = false }
-serde_json.workspace = true
 bytes.workspace = true

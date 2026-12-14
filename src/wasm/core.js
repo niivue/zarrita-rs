@@ -6,8 +6,94 @@ import { defaultWasmSource } from './assets.js'
 import { planCopy, runCopy } from './copy.js'
 
 const NODE_FS = 'node:fs/promises'
-const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
+
+const DTYPE_TAG = {
+  bool: 0,
+  int8: 1,
+  int16: 2,
+  int32: 3,
+  int64: 4,
+  uint8: 5,
+  uint16: 6,
+  uint32: 7,
+  uint64: 8,
+  float16: 9,
+  float32: 10,
+  float64: 11,
+}
+
+const CODEC_TAG = {
+  bytes: 0,
+  transpose: 1,
+  crc32c: 2,
+  'numcodecs.shuffle': 3,
+  'numcodecs.delta': 4,
+  gzip: 5,
+  'numcodecs.gzip': 5,
+  zlib: 6,
+  'numcodecs.zlib': 6,
+  zstd: 7,
+  'numcodecs.zstd': 7,
+  lz4: 8,
+  'numcodecs.lz4': 8,
+  blosc: 9,
+  'numcodecs.blosc': 9,
+}
+
+/** Encode a JSON pipeline spec into the compact binary format read by `zw_pipeline_new`. */
+function encodePipelineSpec(spec) {
+  const { data_type, chunk_shape, codecs } = JSON.parse(spec)
+  const dtype = DTYPE_TAG[data_type]
+  if (dtype === undefined)
+    throw new WasmDecodeError(`unsupported dtype "${data_type}"`)
+  const rank = chunk_shape.length
+  if (rank > 255) throw new WasmDecodeError(`unsupported rank ${rank}`)
+  if (codecs.length > 255)
+    throw new WasmDecodeError(`too many codecs (${codecs.length})`)
+  const out = [dtype, rank]
+  for (let i = 0; i < rank; i++) {
+    const raw = chunk_shape[i]
+    if (!Number.isInteger(raw) || raw < 0 || raw > MAX_U32) {
+      throw new WasmDecodeError(`invalid chunk dimension "${raw}"`)
+    }
+    const d = raw >>> 0
+    out.push(d & 0xff, (d >>> 8) & 0xff, (d >>> 16) & 0xff, (d >>> 24) & 0xff)
+  }
+  out.push(codecs.length)
+  for (let i = 0; i < codecs.length; i++) {
+    const { name, configuration } = codecs[i]
+    const tag = CODEC_TAG[name]
+    if (tag === undefined)
+      throw new WasmDecodeError(`unsupported codec "${name}"`)
+    out.push(tag)
+    if (tag === 0) {
+      const endian = configuration?.endian
+      if (endian !== undefined && endian !== 'little' && endian !== 'big') {
+        throw new WasmDecodeError(`invalid endian "${endian}"`)
+      }
+      out.push(endian === 'big' ? 1 : 0)
+    } else if (tag === 1) {
+      const ord = configuration?.order
+      if (ord === undefined || ord === 'C') {
+        for (let a = 0; a < rank; a++) out.push(a)
+      } else if (ord === 'F') {
+        for (let a = rank - 1; a >= 0; a--) out.push(a)
+      } else if (Array.isArray(ord) && ord.length === rank) {
+        for (let a = 0; a < rank; a++) {
+          const axis = ord[a]
+          if (!Number.isInteger(axis) || axis < 0 || axis >= rank) {
+            throw new WasmDecodeError(`invalid transpose order`)
+          }
+          out.push(axis)
+        }
+      } else {
+        throw new WasmDecodeError(`invalid transpose order`)
+      }
+    }
+  }
+  return new Uint8Array(out)
+}
 
 /** @type {Promise<WebAssembly.Module> | undefined} */
 let modulePromise
@@ -83,12 +169,23 @@ export class WasmDecodeError extends Error {
   }
 }
 
+const MAX_U32 = 0xffffffff
+
+/** Byte range `[start, end)` in linear chunk memory touched by `plan`. */
+function sourceByteSpan(plan, elemSize) {
+  let maxElem = plan.soff
+  for (let i = 0; i < plan.lens.length; i++) {
+    maxElem += (plan.lens[i] - 1) * plan.ssteps[i]
+  }
+  return [plan.soff * elemSize, (maxElem + 1) * elemSize]
+}
+
 /** One wasm instance plus its cache of codec pipelines. Not thread-safe; one per thread. */
 export class Decoder {
   /** @param {WebAssembly.Instance} instance */
   constructor(instance) {
     this.x = instance.exports
-    /** @type {Map<string, number>} */
+    /** @type {Map<string, { h: number, stride: number[] | null }>} */
     this.handles = new Map()
   }
 
@@ -103,27 +200,38 @@ export class Decoder {
   }
 
   #error() {
-    const p = this.x.zw_error_ptr()
-    const n = this.x.zw_error_len()
+    const p = this.x.zw_error_ptr() >>> 0
+    const n = this.x.zw_error_len() >>> 0
     return textDecoder.decode(this.#bytes().slice(p, p + n))
   }
 
-  #copyIn(src) {
-    const ptr = this.x.zw_alloc(src.length)
+  #copyInput(src) {
+    const ptr = this.x.zw_input_ptr(src.length) >>> 0
     this.#bytes().set(src, ptr)
-    return ptr
+  }
+
+  #readStride() {
+    const sp = this.x.zw_stride_ptr() >>> 0
+    const sn = this.x.zw_stride_len() >>> 0
+    return sn > 0
+      ? Array.from(new Uint32Array(this.x.memory.buffer, sp, sn))
+      : []
   }
 
   /** @param {string} spec JSON `{data_type, chunk_shape, codecs}` */
   #pipeline(spec) {
-    let h = this.handles.get(spec)
-    if (h === undefined) {
-      const json = textEncoder.encode(spec)
-      h = this.x.zw_pipeline_new(this.#copyIn(json), json.length)
+    let entry = this.handles.get(spec)
+    if (entry === undefined) {
+      const bin = encodePipelineSpec(spec)
+      this.#copyInput(bin)
+      const h = this.x.zw_pipeline_new(bin.length) >>> 0
       if (h === 0) throw new WasmDecodeError(this.#error())
-      this.handles.set(spec, h)
+      const st = this.#readStride()
+      // Rank 0 (bin[1]) is always the empty stride; elsewhere [] means "unknown".
+      entry = { h, stride: st.length > 0 || bin[1] === 0 ? st : null }
+      this.handles.set(spec, entry)
     }
-    return h
+    return entry
   }
 
   /**
@@ -134,56 +242,110 @@ export class Decoder {
    * @returns {{ buffer: ArrayBuffer, stride: number[] }}
    */
   decode(spec, bytes) {
-    const h = this.#pipeline(spec)
-    const ptr = this.#copyIn(bytes)
-    if (this.x.zw_decode(h, ptr, bytes.length) !== 1) {
+    const p = this.#pipeline(spec)
+    this.#copyInput(bytes)
+    if (this.x.zw_decode_range(p.h, bytes.length, 0, MAX_U32) !== 1) {
       throw new WasmDecodeError(this.#error())
     }
-    const rp = this.x.zw_result_ptr()
-    const rn = this.x.zw_result_len()
-    const sp = this.x.zw_stride_ptr()
-    const sn = this.x.zw_stride_len()
+    const rp = this.x.zw_result_ptr() >>> 0
+    const rn = this.x.zw_result_len() >>> 0
     const mem = this.x.memory.buffer
     const buffer = mem.slice(rp, rp + rn)
-    const stride = Array.from(new Uint32Array(mem, sp, sn))
+    const stride = p.stride ? p.stride.slice() : this.#readStride()
     this.x.zw_result_clear()
     return { buffer, stride }
   }
 
   /**
    * Decode one chunk and copy the projected region straight from wasm memory
-   * into `target.buffer` (typically a SharedArrayBuffer), skipping the
-   * intermediate ArrayBuffer.
+   * into `target.buffer`, skipping the intermediate ArrayBuffer and (for
+   * random-access codecs such as Blosc) skipping untouched compressed blocks.
    * @param {string} spec
    * @param {Uint8Array} bytes
    * @param {{ buffer: ArrayBufferLike, byteOffset: number, elemSize: number, stride: number[], mapping: Array<{from: unknown, to: unknown}> }} target
    */
   decodeInto(spec, bytes, target) {
-    const h = this.#pipeline(spec)
-    const ptr = this.#copyIn(bytes)
-    if (this.x.zw_decode(h, ptr, bytes.length) !== 1) {
+    const p = this.#pipeline(spec)
+    let plan = null
+    let b0 = 0
+    let b1 = MAX_U32
+    if (p.stride !== null) {
+      plan = planCopy(target.stride, p.stride, target.mapping)
+      if (plan === null) throw new WasmDecodeError('unsupported projection')
+      if (plan.empty) return
+      ;[b0, b1] = sourceByteSpan(plan, target.elemSize)
+    }
+    this.#copyInput(bytes)
+    if (this.x.zw_decode_range(p.h, bytes.length, b0, b1) !== 1) {
       throw new WasmDecodeError(this.#error())
     }
     try {
-      const rp = this.x.zw_result_ptr()
-      const rn = this.x.zw_result_len()
-      const sp = this.x.zw_stride_ptr()
-      const sn = this.x.zw_stride_len()
-      const mem = this.x.memory.buffer
-      const stride = Array.from(new Uint32Array(mem, sp, sn))
-      const plan = planCopy(target.stride, stride, target.mapping)
-      if (plan === null) throw new WasmDecodeError('unsupported projection')
+      if (plan === null) {
+        plan = planCopy(target.stride, this.#readStride(), target.mapping)
+        if (plan === null) throw new WasmDecodeError('unsupported projection')
+        if (plan.empty) return
+      }
+      const base = this.x.zw_result_base() >>> 0
+      if (base > 0) {
+        if (base % target.elemSize !== 0) {
+          throw new WasmDecodeError('unaligned partial decode base')
+        }
+        plan.soff -= base / target.elemSize
+      }
       runCopy(
         target.buffer,
         target.byteOffset,
-        mem,
-        rp,
-        rn,
+        this.x.memory.buffer,
+        this.x.zw_result_ptr() >>> 0,
+        this.x.zw_result_len() >>> 0,
         target.elemSize,
         plan,
       )
     } finally {
       this.x.zw_result_clear()
     }
+  }
+
+  /**
+   * Decode one chunk and pack only its projected region contiguously into a
+   * tight ArrayBuffer (used by workers without SharedArrayBuffer so partial
+   * chunks such as slices or halos don't transfer discarded bytes).
+   * @param {string} spec
+   * @param {Uint8Array} bytes
+   * @param {number} elemSize
+   * @param {Array<{from: unknown, to: unknown}>} mapping
+   * @returns {{ buffer: ArrayBuffer, stride: number[] }}
+   */
+  decodeProjected(spec, bytes, elemSize, mapping) {
+    const shape = []
+    const packedMapping = []
+    let totalElems = 1
+    for (let i = 0; i < mapping.length; i++) {
+      const m = mapping[i]
+      if (m.to === null) {
+        packedMapping.push(m)
+        continue
+      }
+      const [from, to, step] = m.to
+      const len = from < to ? Math.floor((to - from - 1) / step) + 1 : 0
+      shape.push(len)
+      totalElems *= len
+      packedMapping.push({ from: m.from, to: [0, len, 1] })
+    }
+    const stride = new Array(shape.length)
+    for (let i = shape.length - 1, s = 1; i >= 0; i--) {
+      stride[i] = s
+      s *= shape[i]
+    }
+    const buffer = new ArrayBuffer(totalElems * elemSize)
+    if (totalElems === 0) return { buffer, stride }
+    this.decodeInto(spec, bytes, {
+      buffer,
+      byteOffset: 0,
+      elemSize,
+      stride,
+      mapping: packedMapping,
+    })
+    return { buffer, stride }
   }
 }

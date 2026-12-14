@@ -146,6 +146,8 @@ function createContext<D extends DataType>(
   }
 
   const nativeOrder = getArrayOrder(metadata.codecs)
+  // Normalized once, so chunk reads hit the same keys as writes and metadata.
+  const basePath = location.resolve('.').path
   return {
     ...sharedContext,
     kind: 'regular',
@@ -158,8 +160,8 @@ function createContext<D extends DataType>(
     }),
     getStrides: makeStrideGetter(nativeOrder),
     async getChunkBytes(chunkCoords, options) {
-      const chunkKey = sharedContext.encodeChunkKey(chunkCoords)
-      const chunkPath = location.resolve(chunkKey).path
+      const chunkPath =
+        `${basePath}${sharedContext.encodeChunkKey(chunkCoords)}` as AbsolutePath
       return location.store.get(chunkPath, options)
     },
   }
