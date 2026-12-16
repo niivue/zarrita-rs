@@ -38,15 +38,21 @@ function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
   )
 }
 
+interface FallbackState {
+  opts?: FetchStoreOptions
+  store?: BaseFetchStore
+}
+
+// Kept off the class: a private member would make a plain `@zarrita/storage`
+// FetchStore no longer assignable to this package's `FetchStore` type.
+const fallbacks = new WeakMap<BaseFetchStore, FallbackState>()
+
 /**
  * FetchStore wrapper that defaults `useSuffixRequest` to `true` (saving a
  * `HEAD` round trip per Zarr v3 shard on Cloudflare R2, S3, GCS, and Hugging
  * Face) and falls back to `HEAD` + `GET` if a server rejects suffix ranges.
  */
 export class FetchStore extends BaseFetchStore {
-  #fallbackOpts?: FetchStoreOptions
-  #fallback?: BaseFetchStore
-
   constructor(url: string | URL, options: FetchStoreOptions = {}) {
     const autoSuffix = options.useSuffixRequest === undefined
     super(
@@ -59,7 +65,9 @@ export class FetchStore extends BaseFetchStore {
             fetch: checkSuffix(options.fetch),
           },
     )
-    if (autoSuffix) this.#fallbackOpts = { ...options, useSuffixRequest: false }
+    fallbacks.set(this, {
+      opts: autoSuffix ? { ...options, useSuffixRequest: false } : undefined,
+    })
   }
 
   override async getRange(
@@ -71,9 +79,10 @@ export class FetchStore extends BaseFetchStore {
       // Copied: `url` is public and may be replaced, or mutated if it is a URL,
       // while the request is pending.
       const url = String(this.url)
-      if (this.#fallback?.url === url) {
+      const state = fallbacks.get(this) ?? {}
+      if (state.store?.url === url) {
         return sliceSuffix(
-          await this.#fallback.getRange(key, range, options),
+          await state.store.getRange(key, range, options),
           range.suffixLength,
         )
       }
@@ -83,10 +92,10 @@ export class FetchStore extends BaseFetchStore {
           range.suffixLength,
         )
       } catch (err) {
-        if (this.#fallbackOpts && !isAbortError(err, options?.signal)) {
-          const fallback = new BaseFetchStore(url, this.#fallbackOpts)
+        if (state.opts && !isAbortError(err, options?.signal)) {
+          const fallback = new BaseFetchStore(url, state.opts)
           const bytes = await fallback.getRange(key, range, options)
-          this.#fallback = fallback
+          state.store = fallback
           return sliceSuffix(bytes, range.suffixLength)
         }
         throw err
