@@ -111,6 +111,21 @@ describe('withRangeCoalescing', () => {
       ])
     })
 
+    it('keeps ranges inside an oversized group in that group', async () => {
+      const inner = fakeStore()
+      const store = withRangeCoalescing(inner, { maxGroupBytes: 250 })
+
+      await Promise.all([
+        store.getRange('/data/chunk', { offset: 0, length: 300 }),
+        store.getRange('/data/chunk', { offset: 0, length: 300 }),
+        store.getRange('/data/chunk', { offset: 100, length: 10 }),
+      ])
+
+      expect(inner.getRange.mock.calls.map((c) => c[1])).toEqual([
+        { offset: 0, length: 300 },
+      ])
+    })
+
     it('groups requests from different paths independently', async () => {
       const inner = fakeStore()
       const store = withRangeCoalescing(inner)

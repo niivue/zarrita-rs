@@ -203,6 +203,21 @@ test('partial writes through an unnormalized Location keep existing data', async
   expect([...(await zarr.get(arr)).data]).toEqual([9, 1, 1, 1])
 })
 
+test('a failed partial write leaves the stored chunk unchanged', async () => {
+  const store = new Map<string, Uint8Array>()
+  const arr = await zarr.create(store, {
+    dtype: 'uint8',
+    shape: [4],
+    chunkShape: [4],
+  })
+  await zarr.set(arr, null, 1)
+  store.set = () => {
+    throw new Error('write failed')
+  }
+  await expect(zarr.set(arr, [1], 9)).rejects.toThrow('write failed')
+  expect([...(await zarr.get(arr)).data]).toEqual([1, 1, 1, 1])
+})
+
 test('rejects separators that could escape the store, before writing metadata', async () => {
   const store = new Map<string, Uint8Array>()
   await expect(

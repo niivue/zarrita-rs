@@ -110,15 +110,10 @@ export async function set<Dtype extends DataType, Arr extends Chunk<Dtype>>(
         chunkData = await arr.getChunk(chunkCoords).then(({ data }) => data)
         const { buffer, byteOffset, byteLength } =
           chunkData as unknown as Uint8Array<ArrayBuffer>
-        const source = (value as { data?: { buffer?: unknown } } | null)?.data
-        // `value` may be a view of this stored chunk: edit a copy instead. Only an
-        // ordinary ArrayBuffer of this realm can be ruled out by identity; shared
-        // memory gets a new wrapper whenever it is posted.
-        if (
-          source?.buffer &&
-          buffer &&
-          (buffer === source.buffer || !(buffer instanceof ArrayBuffer))
-        ) {
+        // Edit a copy: the decoded chunk may be a view of the stored bytes (an
+        // uncompressed chunk in a memory store) or of `value`, and a failed
+        // `store.set` must leave the store unchanged.
+        if (buffer) {
           chunkData = new context.TypedArray(
             buffer.slice(byteOffset, byteOffset + byteLength),
           )

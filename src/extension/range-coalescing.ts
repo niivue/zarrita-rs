@@ -110,7 +110,8 @@ function groupRequests(
     const nextEnd = Math.max(groupEnd, reqEnd)
     if (
       req.offset <= groupEnd + coalesceSize &&
-      nextEnd - groupStart <= maxGroupBytes
+      // A range inside the group adds no bytes, even past the cap.
+      (reqEnd <= groupEnd || nextEnd - groupStart <= maxGroupBytes)
     ) {
       current.push(req)
       groupEnd = nextEnd

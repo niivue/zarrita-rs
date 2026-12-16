@@ -123,6 +123,20 @@ pub fn decompress_range_into(
         .unwrap_or(nbytes)
         .min(nbytes);
     let win_len = win_end - win_start;
+    // Walk the block and split headers first: a corrupt header must fail
+    // before it grows `out`, since wasm linear memory never shrinks.
+    for j in first_block..=last_block {
+        let is_leftover = j == nblocks - 1 && leftover > 0;
+        let bsize = if is_leftover { leftover } else { blocksize };
+        let mut off = block_start(src, j)?;
+        for _ in 0..nsplits(bsize, flags, typesize, is_leftover) {
+            off = u32le(src, off)?
+                .checked_add(4)
+                .and_then(|n| n.checked_add(off))
+                .filter(|&end| end <= src.len())
+                .ok_or_else(|| err("split exceeds buffer"))?;
+        }
+    }
     grow(out, win_len)?;
 
     SCRATCH_TMP.with(|cell| {
@@ -134,11 +148,7 @@ pub fn decompress_range_into(
             let is_leftover = j == nblocks - 1 && leftover > 0;
             let bsize = if is_leftover { leftover } else { blocksize };
             let dobitshuffle = may_bitshuffle && bsize >= typesize;
-            let hdr_off = j
-                .checked_mul(4)
-                .and_then(|x| HEADER.checked_add(x))
-                .ok_or_else(|| err("header overflow"))?;
-            let start = u32le(src, hdr_off)?;
+            let start = block_start(src, j)?;
             let rel = (j - first_block) * blocksize;
             let dest = &mut out[rel..rel + bsize];
             let staged = if doshuffle || dobitshuffle {
@@ -163,6 +173,23 @@ pub fn decompress_range_into(
 }
 
 #[inline(never)]
+fn block_start(src: &[u8], block: usize) -> Result<usize> {
+    let hdr_off = block
+        .checked_mul(4)
+        .and_then(|x| HEADER.checked_add(x))
+        .ok_or_else(|| err("header overflow"))?;
+    u32le(src, hdr_off)
+}
+
+fn nsplits(bsize: usize, flags: u8, typesize: usize, is_leftover: bool) -> usize {
+    let split = flags & DONT_SPLIT == 0
+        && typesize <= MAX_SPLITS
+        && bsize.is_multiple_of(typesize)
+        && bsize / typesize >= MIN_BUFFERSIZE
+        && !is_leftover;
+    if split { typesize } else { 1 }
+}
+
 fn decompress_block(
     src: &[u8],
     mut off: usize,
@@ -173,12 +200,7 @@ fn decompress_block(
     is_leftover: bool,
 ) -> Result<()> {
     let bsize = out.len();
-    let split = flags & DONT_SPLIT == 0
-        && typesize <= MAX_SPLITS
-        && bsize.is_multiple_of(typesize)
-        && bsize / typesize >= MIN_BUFFERSIZE
-        && !is_leftover;
-    let nsplits = if split { typesize } else { 1 };
+    let nsplits = nsplits(bsize, flags, typesize, is_leftover);
     let neblock = bsize / nsplits;
     for s in 0..nsplits {
         let cb = u32le(src, off)?;
@@ -626,5 +648,22 @@ mod bit_tests {
                 assert_eq!(a, b, "ts={ts} n={n}");
             }
         }
+    }
+
+    #[test]
+    fn corrupt_split_header_fails_before_allocating() {
+        // 80 bytes declaring one 16 MiB shuffled block in 4 splits; the
+        // second split's length runs past the buffer.
+        let nbytes = 16u32 << 20;
+        let mut c = vec![2u8, 1, 0x01, 4];
+        for v in [nbytes, nbytes, 80, 20, 4] {
+            c.extend(v.to_le_bytes());
+        }
+        c.extend([0u8; 4]);
+        c.extend(1000u32.to_le_bytes());
+        c.resize(80, 0);
+        let mut out = Vec::new();
+        assert!(super::decompress_range_into(&c, 0, usize::MAX, 1, &mut out).is_err());
+        assert_eq!(out.capacity(), 0);
     }
 }
