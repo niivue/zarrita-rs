@@ -26,20 +26,13 @@ function checkSuffix(
   return async (request: Request): Promise<Response> => {
     const response = await fetchFn(request)
     const suffix = /^bytes=-(\d+)$/.exec(request.headers.get('Range') ?? '')
-    if (!suffix) return response
-    if ([400, 416, 501].includes(response.status)) {
-      throw new SuffixRangeError(
-        `Suffix range request rejected: ${response.status}`,
-      )
+    const { status } = response
+    if (!suffix || ![206, 400, 416, 501].includes(status)) return response
+    const body = status === 206 ? await response.arrayBuffer() : undefined
+    if (!body || body.byteLength > Number(suffix[1])) {
+      throw new SuffixRangeError(`Suffix range request unsupported: ${status}`)
     }
-    if (response.status !== 206) return response
-    const body = await response.arrayBuffer()
-    if (body.byteLength > Number(suffix[1])) {
-      throw new SuffixRangeError(
-        'Server does not support suffix range requests',
-      )
-    }
-    return new Response(body, { status: 206, headers: response.headers })
+    return new Response(body, { status, headers: response.headers })
   }
 }
 

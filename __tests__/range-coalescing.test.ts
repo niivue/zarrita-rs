@@ -116,7 +116,7 @@ describe('withRangeCoalescing', () => {
       const store = withRangeCoalescing(inner, { maxGroupBytes: 250 })
 
       await Promise.all([
-        store.getRange('/data/chunk', { offset: 0, length: 300 }),
+        store.getRange('/data/chunk', { offset: 0, length: 10 }),
         store.getRange('/data/chunk', { offset: 0, length: 300 }),
         store.getRange('/data/chunk', { offset: 100, length: 10 }),
       ])

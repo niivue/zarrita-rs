@@ -138,7 +138,7 @@ and `wasmUrl` to `configureWasm`.
 
 ```sh
 bun install
-bun run build:wasm  # needs wasm32-unknown-unknown + clang (zstd); uses wasm-opt (binaryen 134) if installed
+bun run build:wasm  # needs wasm32-unknown-unknown + clang (zstd); uses wasm-opt (binaryen 132+) if installed
 bun run build       # packages the committed src/wasm/zarrita.wasm
 bun run test        # zarrita.js's own test suite, wasm-path tests, built-entry check
 bun run lint        # Biome and the wasm fingerprint

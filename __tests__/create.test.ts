@@ -203,19 +203,30 @@ test('partial writes through an unnormalized Location keep existing data', async
   expect([...(await zarr.get(arr)).data]).toEqual([9, 1, 1, 1])
 })
 
-test('a failed partial write leaves the stored chunk unchanged', async () => {
+test('partial writes through a byte cache persist; a failed one stores nothing', async () => {
   const store = new Map<string, Uint8Array>()
-  const arr = await zarr.create(store, {
+  const cached = zarr.withByteCaching({
+    get: async (key: zarr.AbsolutePath) => store.get(key),
+    set: async (key: zarr.AbsolutePath, value: Uint8Array) => {
+      store.set(key, value)
+    },
+  })
+  const arr = await zarr.create(cached, {
     dtype: 'uint8',
     shape: [4],
     chunkShape: [4],
   })
-  await zarr.set(arr, null, 1)
+  const stored = async () => [
+    ...(await zarr.get(await zarr.open(store, { kind: 'array' }))).data,
+  ]
+  await zarr.set(arr, [0], 1)
+  await zarr.set(arr, [1], 2)
+  expect(await stored()).toEqual([1, 2, 0, 0])
   store.set = () => {
     throw new Error('write failed')
   }
-  await expect(zarr.set(arr, [1], 9)).rejects.toThrow('write failed')
-  expect([...(await zarr.get(arr)).data]).toEqual([1, 1, 1, 1])
+  await expect(zarr.set(arr, [2], 9)).rejects.toThrow('write failed')
+  expect(await stored()).toEqual([1, 2, 0, 0])
 })
 
 test('rejects separators that could escape the store, before writing metadata', async () => {

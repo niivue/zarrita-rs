@@ -165,6 +165,40 @@ describe('withByteCaching', () => {
       expect(inner1.get).toHaveBeenCalledOnce()
       expect(inner2.get).not.toHaveBeenCalled()
     })
+
+    it('a write bypasses the shared cache for its path and leaves the handle alone', async () => {
+      const data = new Map<string, Uint8Array>([['/a', new Uint8Array([0])]])
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+      // A query builder runs once per `then`: only the caller's await may call it.
+      const handle = {
+        // biome-ignore lint/suspicious/noThenProperty: a thenable write handle
+        then: vi.fn((resolve: () => void) => resolve()),
+      }
+      const inner = {
+        async get(key: AbsolutePath) {
+          const value = data.get(key)
+          await gate
+          return value
+        },
+        set(key: AbsolutePath, value: Uint8Array) {
+          data.set(key, value)
+          return handle
+        },
+      }
+      const cache = new Map<string, Uint8Array | undefined>()
+      const reader = withByteCaching(inner, { cache })
+      const writer = withByteCaching(inner, { cache })
+
+      const stale = reader.get('/a')
+      const result = writer.set('/a', new Uint8Array([1]))
+      expect(result).toBe(handle)
+      await result
+      expect(handle.then).toHaveBeenCalledOnce()
+      release()
+      await stale
+      expect(cache.has('/a')).toBe(false)
+      expect(await reader.get('/a')).toEqual(new Uint8Array([1]))
+    })
   })
 
   describe('in-flight deduplication', () => {

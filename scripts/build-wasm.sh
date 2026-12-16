@@ -16,7 +16,7 @@ cargo build -p zarrita-rs --target wasm32-unknown-unknown --profile wasm
 out=target/wasm32-unknown-unknown/wasm/zarrita_rs.wasm
 if command -v wasm-opt >/dev/null 2>&1; then
   # Optimized beside the build, so a failing wasm-opt leaves src/wasm untouched.
-  # --remove-exports needs a recent binaryen (120 lacks it; 134 works).
+  # --remove-exports needs a recent binaryen (120 lacks it; 132 and 134 work).
   wasm-opt "--remove-exports=rust_zstd_wasm_shim_*" -O3 --enable-simd --enable-bulk-memory --dce --remove-unused-module-elements "$out" -o "$out.opt"
   out=$out.opt
 else

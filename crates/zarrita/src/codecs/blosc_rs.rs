@@ -130,11 +130,7 @@ pub fn decompress_range_into(
         let bsize = if is_leftover { leftover } else { blocksize };
         let mut off = block_start(src, j)?;
         for _ in 0..nsplits(bsize, flags, typesize, is_leftover) {
-            off = u32le(src, off)?
-                .checked_add(4)
-                .and_then(|n| n.checked_add(off))
-                .filter(|&end| end <= src.len())
-                .ok_or_else(|| err("split exceeds buffer"))?;
+            off = split(src, off)?.1;
         }
     }
     grow(out, win_len)?;
@@ -172,7 +168,6 @@ pub fn decompress_range_into(
     Ok((win_start, win_len))
 }
 
-#[inline(never)]
 fn block_start(src: &[u8], block: usize) -> Result<usize> {
     let hdr_off = block
         .checked_mul(4)
@@ -190,6 +185,18 @@ fn nsplits(bsize: usize, flags: u8, typesize: usize, is_leftover: bool) -> usize
     if split { typesize } else { 1 }
 }
 
+/// The split at `off` and the offset after it.
+fn split(src: &[u8], off: usize) -> Result<(&[u8], usize)> {
+    let len = u32le(src, off)?;
+    let start = off + 4; // u32le checked off + 4 <= src.len()
+    let end = start
+        .checked_add(len)
+        .filter(|&end| end <= src.len())
+        .ok_or_else(|| err("split exceeds buffer"))?;
+    Ok((&src[start..end], end))
+}
+
+#[inline(never)]
 fn decompress_block(
     src: &[u8],
     mut off: usize,
@@ -203,18 +210,9 @@ fn decompress_block(
     let nsplits = nsplits(bsize, flags, typesize, is_leftover);
     let neblock = bsize / nsplits;
     for s in 0..nsplits {
-        let cb = u32le(src, off)?;
-        off = off
-            .checked_add(4)
-            .ok_or_else(|| err("split exceeds buffer"))?;
-        let end = off
-            .checked_add(cb)
-            .ok_or_else(|| err("split exceeds buffer"))?;
-        let input = src
-            .get(off..end)
-            .ok_or_else(|| err("split exceeds buffer"))?;
+        let (input, end) = split(src, off)?;
         let dst = &mut out[s * neblock..(s + 1) * neblock];
-        if cb == neblock {
+        if input.len() == neblock {
             dst.copy_from_slice(input);
         } else {
             let n = match compformat {

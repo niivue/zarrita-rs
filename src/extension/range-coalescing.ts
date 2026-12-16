@@ -185,7 +185,8 @@ export const withRangeCoalescing = defineStoreExtension(
 
       const pathPromises: Promise<void>[] = []
       for (const [path, requests] of work) {
-        requests.sort((a, b) => a.offset - b.offset)
+        // Longest first among equal offsets, so same-offset prefixes join its group.
+        requests.sort((a, b) => a.offset - b.offset || b.length - a.length)
         const groups = groupRequests(requests, coalesceSize, maxGroupBytes)
         emitFlush(onFlush, {
           path,
