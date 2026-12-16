@@ -204,6 +204,24 @@ describe('FetchStore suffix range default and fallback', () => {
     ])
   })
 
+  it('falls back to HEAD+GET when a 206 suffix answer is the file head', async () => {
+    const file = new Uint8Array([10, 20, 30, 40, 50, 60])
+    const store = new zarr.FetchStore('https://sirv.test/s.zarr', {
+      async fetch(req) {
+        if (req.method === 'HEAD') {
+          return new Response(null, { headers: { 'Content-Length': '6' } })
+        }
+        const range = req.headers.get('range')
+        // Vite's sirv parses `bytes=-2` as `bytes=0-2`.
+        if (range === 'bytes=-2')
+          return new Response(file.slice(0, 3), { status: 206 })
+        return new Response(file.slice(4), { status: 206 })
+      },
+    })
+    const res = await store.getRange('/c/0', { suffixLength: 2 })
+    expect(Array.from(res ?? [])).toEqual([50, 60])
+  })
+
   it('slices trailing bytes when server responds 200 OK to a suffix range', async () => {
     const payload = new Uint8Array([10, 20, 30, 40, 50, 60])
     const store = new zarr.FetchStore('https://example.test/s.zarr', {

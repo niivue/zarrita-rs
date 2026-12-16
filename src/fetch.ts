@@ -12,6 +12,25 @@ function sliceSuffix(
   return bytes
 }
 
+/**
+ * Rejects a 206 to `Range: bytes=-N` that carries more than N bytes: some
+ * servers (Vite's sirv) read it as `bytes=0-N` and send the first N+1 bytes.
+ */
+function checkSuffix(
+  fetchFn: (request: Request) => Promise<Response> = (r) => fetch(r),
+) {
+  return async (request: Request): Promise<Response> => {
+    const response = await fetchFn(request)
+    const suffix = /^bytes=-(\d+)$/.exec(request.headers.get('Range') ?? '')
+    if (!suffix || response.status !== 206) return response
+    const body = await response.arrayBuffer()
+    if (body.byteLength > Number(suffix[1])) {
+      throw new Error('Server does not support suffix range requests')
+    }
+    return new Response(body, { status: 206, headers: response.headers })
+  }
+}
+
 function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
   return (
     Boolean(signal?.aborted) ||
@@ -30,7 +49,16 @@ export class FetchStore extends BaseFetchStore {
 
   constructor(url: string | URL, options: FetchStoreOptions = {}) {
     const autoSuffix = options.useSuffixRequest === undefined
-    super(url, autoSuffix ? { ...options, useSuffixRequest: true } : options)
+    super(
+      url,
+      options.useSuffixRequest === false
+        ? options
+        : {
+            ...options,
+            useSuffixRequest: true,
+            fetch: checkSuffix(options.fetch),
+          },
+    )
     if (autoSuffix) this.#fallbackOpts = { ...options, useSuffixRequest: false }
   }
 

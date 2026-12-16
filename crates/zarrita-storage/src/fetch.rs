@@ -54,16 +54,26 @@ impl FetchStore {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Option<Bytes>> {
+        Ok(self.send_status(req).await?.1)
+    }
+
+    async fn send_status(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(StatusCode, Option<Bytes>)> {
         let resp = req
             .send()
             .await
             .map_err(|e| StoreError::Other(e.to_string()))?;
         match resp.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(Some(
-                resp.bytes()
-                    .await
-                    .map_err(|e| StoreError::Other(e.to_string()))?,
+            StatusCode::NOT_FOUND => Ok((StatusCode::NOT_FOUND, None)),
+            s @ (StatusCode::OK | StatusCode::PARTIAL_CONTENT) => Ok((
+                s,
+                Some(
+                    resp.bytes()
+                        .await
+                        .map_err(|e| StoreError::Other(e.to_string()))?,
+                ),
             )),
             s => Err(StoreError::HttpStatus(s.as_u16())),
         }
@@ -112,12 +122,24 @@ impl Readable for FetchStore {
                 }
                 if self.use_suffix_request.load(Ordering::Relaxed) {
                     let res = self
-                        .send(
+                        .send_status(
                             self.client
                                 .get(url.clone())
                                 .header(header::RANGE, format!("bytes=-{suffix_length}")),
                         )
-                        .await;
+                        .await
+                        .and_then(|(status, bytes)| {
+                            // A 206 longer than N is not a suffix: Vite's sirv reads
+                            // `bytes=-N` as `bytes=0-N` and sends the first N+1 bytes.
+                            let oversized = bytes
+                                .as_ref()
+                                .is_some_and(|b| b.len() as u64 > suffix_length);
+                            if status == StatusCode::PARTIAL_CONTENT && oversized {
+                                Err(StoreError::HttpStatus(416))
+                            } else {
+                                Ok(bytes)
+                            }
+                        });
                     match res {
                         Ok(bytes) => Ok(slice_suffix(bytes, suffix_length)),
                         Err(StoreError::HttpStatus(400 | 416 | 501)) if self.auto_fallback => {

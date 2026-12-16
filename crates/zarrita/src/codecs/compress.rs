@@ -197,6 +197,9 @@ impl BytesToBytesCodec for ZstdCodec {
     ) -> Option<Result<(usize, usize)>> {
         let cap = zstd_single_frame_size(src)?;
         if out.len() < cap {
+            if out.try_reserve(cap - out.len()).is_err() {
+                return Some(Err(other("zstd: chunk too large to allocate")));
+            }
             out.resize(cap, 0);
         }
         Some(
@@ -222,6 +225,9 @@ fn lz4_decompress_into(src: &[u8], out: &mut Vec<u8>) -> Result<usize> {
         return Err(other("lz4: size header exceeds block"));
     }
     if out.len() < n {
+        // Fallible: an aborting allocation would trap the wasm instance for later chunks.
+        out.try_reserve(n - out.len())
+            .map_err(|_| other("lz4: chunk too large to allocate"))?;
         out.resize(n, 0);
     }
     let written = lz4_flex::block::decompress_into(block, &mut out[..n]).map_err(other)?;
