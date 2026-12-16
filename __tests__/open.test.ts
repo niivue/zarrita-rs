@@ -21,7 +21,7 @@ import {
 } from 'vitest'
 
 import { NotFoundError } from '../src/errors.js'
-import { root } from '../src/hierarchy.js'
+import { Group, root } from '../src/hierarchy.js'
 import type {
   ArrayMetadata,
   ArrayMetadataV2,
@@ -620,6 +620,15 @@ describe('v2', () => {
   it('opens group from root', async () => {
     const grp = await open(store, { kind: 'group' })
     expect(grp.path).toBe('/')
+  })
+
+  it('falls back to the group when .zarray metadata is unsupported', async () => {
+    const json = (o: unknown) => new TextEncoder().encode(JSON.stringify(o))
+    const store = new Map([
+      ['/.zgroup', json({ zarr_format: 2 })],
+      ['/.zarray', json({ zarr_format: 2, shape: [1], dtype: '<c8' })],
+    ])
+    expect(await open.v2(store)).toBeInstanceOf(Group)
   })
 
   it('throws when group is not found', async () => {

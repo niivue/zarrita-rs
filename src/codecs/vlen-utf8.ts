@@ -19,15 +19,14 @@ export class VLenUTF8 {
 
   decode(bytes: Uint8Array): Chunk<String> {
     const decoder = new TextDecoder()
-    const view = new DataView(bytes.buffer)
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     const data: Array<string> = Array(view.getUint32(0, true))
     let pos = 4
     for (let i = 0; i < data.length; i++) {
       const itemLength = view.getUint32(pos, true)
       pos += 4
-      data[i] = decoder.decode(
-        (bytes.buffer as ArrayBuffer).slice(pos, pos + itemLength),
-      )
+      // Copied: browsers' TextDecoder rejects shared memory.
+      data[i] = decoder.decode(bytes.slice(pos, pos + itemLength))
       pos += itemLength
     }
     return { data, shape: this.#shape, stride: this.#strides }

@@ -98,9 +98,11 @@ async function createArray<Store extends Mutable, Dtype extends DataType>(
     dimension_names: options.dimensionNames,
     attributes: options.attributes ?? {},
   } satisfies ArrayMetadata<Dtype>
+  // Validates, so a rejected call cannot overwrite an existing array's metadata.
+  const array = new Array(location.store, location.path, metadata)
   await location.store.set(
     location.resolve('zarr.json').path,
     jsonEncodeObject(metadata),
   )
-  return new Array(location.store, location.path, metadata)
+  return array
 }

@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>zarrita vs zarrita-rs</title>
+<style>
+	body { font: 14px system-ui, sans-serif; margin: 2rem; max-width: 60rem; }
+	label { display: block; margin: .5rem 0; }
+	input[type=text] { width: 100%; }
+	table { border-collapse: collapse; margin-top: 1rem; }
+	td, th { border: 1px solid #ccc; padding: .3rem .6rem; text-align: right; }
+	td:first-child, th:first-child { text-align: left; }
+</style>
+<h1>zarrita.js vs zarrita-rs</h1>
+<p>Reads the same array with each library over HTTP. The server must allow CORS.</p>
+<label>Preset
+	<select id="preset">
+		<option value="https://data.niivue.com/T1_250um_brain_PMID28291265_20261210.ome.zarr|0">Cloudflare: T1 250um brain (sharded blosc+zstd u8)</option>
+		<option value="https://data.niivue.com/sub-EXC004_acq-FA20_FLASH_100um.ome.zarr|0">Cloudflare: Ex vivo brain 100um (sharded blosc+zstd u8)</option>
+		<option value="https://huggingface.co/datasets/neurodeskorg/webapps/resolve/248c2aa1ba312b1af7402199d210a5d3aa0f97dc/omezarr3d/hoa_heart_s2028.ome.zarr|scale0">HF: HOA Human Heart (sharded blosc+zstd+shuffle u16)</option>
+		<option value="https://huggingface.co/datasets/neurodeskorg/webapps/resolve/3cca67418db4ce264ba4ac58710f976fdb178d30/omezarr3d/calyptratus.ome.zarr|scale0">HF: Chameleon (sharded zstd u8)</option>
+		<option value="https://huggingface.co/datasets/neurodeskorg/webapps/resolve/f7cb7ad92d8ceacb1f922ecb17b0a60fd9710c71/omezarr2d/sentinel2-richat-structure.ome.zarr|0">HF: Sentinel-2 2D (sharded shuffle+gzip u16)</option>
+		<option value="https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr|0">IDR: 6001240 (v2 blosc+lz4 u16)</option>
+	</select>
+</label>
+<label>Store URL <input id="url" type="text" value="https://data.niivue.com/T1_250um_brain_PMID28291265_20261210.ome.zarr"></label>
+<label>Array path in store <input id="path" type="text" value="0"></label>
+<label>Selection
+	<select id="sel">
+		<option value="plane-z">middle plane (last two axes)</option>
+		<option value="plane-x">middle plane (orthogonal, strided)</option>
+		<option value="halo-brick">134^3 brick (3-voxel halo crossing chunks)</option>
+		<option value="full">whole array</option>
+	</select>
+</label>
+<label>Timed reads per library <input id="iters" type="number" value="5" min="1" max="50"></label>
+<button id="run" type="button">Run</button>
+<div id="out"></div>
+<script type="module" src="./compare.js"></script>

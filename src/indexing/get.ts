@@ -12,10 +12,13 @@ import {
   sharedOutputByDefault,
   WasmDecodeError,
   wasmDecodeInto,
+  wasmDecodeProjected,
+  willUseWorkers,
 } from '../wasm/pool.js'
-import { BasicIndexer } from './indexer.js'
+import { BasicIndexer, type IndexerProjection } from './indexer.js'
 import type {
   GetOptions,
+  Indices,
   Prepare,
   SetFromChunk,
   SetScalar,
@@ -28,6 +31,19 @@ function unwrap<D extends DataType>(
   idx: number,
 ): Scalar<D> {
   return ('get' in arr ? arr.get(idx) : arr[idx]) as Scalar<D>
+}
+
+function isZeroFill(v: unknown): boolean {
+  return v === null || v === 0n || (v === 0 && !Object.is(v, -0))
+}
+
+/** The same projections, with `from` indexing a chunk packed to its selection. */
+function packedMapping(
+  mapping: IndexerProjection[],
+): { from: Indices; to: Indices }[] {
+  return mapping.flatMap(({ to }) =>
+    to === null ? [] : [{ from: [0, Math.max(0, to[1] - to[0]), 1], to }],
+  )
 }
 
 export async function get<
@@ -74,11 +90,10 @@ export async function get<
   const size = indexer.shape.reduce((a, b) => a * b, 1)
   // zarrita-rs: with shared output, workers decode straight into `out`.
   // Sharded arrays qualify too: their context reads and decodes inner chunks.
-  const plan =
+  const canUseFastBytes =
     (setter as { directWrite?: boolean }).directWrite === true &&
     arr.getChunk === ZarrArray.prototype.getChunk
-      ? context.codec.wasmPlan()
-      : undefined
+  const plan = canUseFastBytes ? context.codec.wasmPlan() : undefined
   const sharedOutput =
     opts.useSharedArrayBuffer ||
     (plan !== undefined && plan.elemSize > 0 && sharedOutputByDefault())
@@ -104,37 +119,73 @@ export async function get<
   )
 
   const queue = opts.createQueue?.() ?? createQueue()
-  const direct =
+  const outView =
+    ArrayBuffer.isView(out.data) && !(out.data instanceof DataView)
+      ? out.data
+      : undefined
+  const zeroFill = outView !== undefined && isZeroFill(context.fillValue)
+  const useDirect =
     plan !== undefined &&
-    ArrayBuffer.isView(out.data) &&
-    isSharedBuffer(out.data.buffer)
-  if (direct && plan) {
-    const wasm = plan
-    const target = out.data as unknown as ArrayBufferView
+    outView !== undefined &&
+    (isSharedBuffer(outView.buffer) || !willUseWorkers(plan.decodedSize))
+  if (canUseFastBytes && outView) {
+    const target = outView
+    let cachedFill: Arr | undefined
     for (const { chunkCoords, mapping } of indexer) {
       queue.add(async () => {
         signal?.throwIfAborted()
         const bytes = await context.getChunkBytes(chunkCoords, { signal })
         signal?.throwIfAborted()
-        if (bytes) {
+        if (!bytes) {
+          if (zeroFill) return
+          if (!cachedFill) {
+            const chunk = fillChunk(context)
+            cachedFill = setter.prepare(chunk.data, chunk.shape, chunk.stride)
+          }
+          setter.setFromChunk(out, cachedFill, mapping)
+          return
+        }
+        if (useDirect && plan) {
           try {
-            await wasmDecodeInto(wasm.spec, bytes, wasm.decodedSize, {
+            await wasmDecodeInto(plan.spec, bytes, plan.decodedSize, {
               buffer: target.buffer,
               byteOffset: target.byteOffset,
-              elemSize: wasm.elemSize,
+              elemSize: plan.elemSize,
               stride: out.stride,
               mapping,
             })
             return
           } catch (err) {
             if (!(err instanceof WasmDecodeError)) throw err
-            // Let the regular pipeline fall back to JS or raise a
-            // proper CodecPipelineError.
+          }
+        } else if (plan) {
+          const packed = packedMapping(mapping)
+          const shape = packed.map((m) => m.from[1])
+          const size = shape.reduce((a, b) => a * b, 1)
+          // Pack partial chunks on the worker so slices/halos don't transfer
+          // discarded bytes back to the main thread.
+          if (size * plan.elemSize < plan.decodedSize) {
+            try {
+              const { buffer, stride } = await wasmDecodeProjected(
+                plan.spec,
+                bytes,
+                plan.decodedSize,
+                plan.elemSize,
+                mapping,
+              )
+              const data = new context.TypedArray(buffer)
+              setter.setFromChunk(
+                out,
+                setter.prepare(data, shape, stride),
+                packed,
+              )
+              return
+            } catch (err) {
+              if (!(err instanceof WasmDecodeError)) throw err
+            }
           }
         }
-        const chunk = bytes
-          ? await context.codec.decode(bytes)
-          : fillChunk(context)
+        const chunk = await context.codec.decode(bytes)
         setter.setFromChunk(
           out,
           setter.prepare(chunk.data, chunk.shape, chunk.stride),

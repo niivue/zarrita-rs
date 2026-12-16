@@ -24,7 +24,9 @@ function mergeSignals(
   signals: ReadonlyArray<AbortSignal | undefined>,
 ): AbortSignal | undefined {
   const present: AbortSignal[] = []
-  for (const s of signals) if (s) present.push(s)
+  for (const s of signals) {
+    if (s && !present.includes(s)) present.push(s)
+  }
   if (present.length === 0) return undefined
   if (present.length === 1) return present[0]
   return AbortSignal.any(present)
@@ -70,6 +72,14 @@ export interface RangeCoalescingOptions {
    */
   coalesceSize?: number
   /**
+   * Maximum byte span of a coalesced fetch group. Caps batch size so large
+   * reads keep HTTP/2 parallelism and pipeline decoding while downloading.
+   * A single request larger than this is still fetched intact.
+   *
+   * Default: 4194304 (4 MiB). Pass `Infinity` for unbounded coalescing.
+   */
+  maxGroupBytes?: number
+  /**
    * Optional observability hook. Called once per microtask flush, per path,
    * with a fresh `FlushReport`. Errors thrown from the callback are
    * swallowed via `console.warn`; async return values are ignored.
@@ -81,10 +91,12 @@ export interface RangeCoalescingOptions {
 }
 
 const DEFAULT_COALESCE_SIZE = 32768
+const DEFAULT_MAX_GROUP_BYTES = 4 * 1024 * 1024
 
 function groupRequests(
   sorted: PendingRequest[],
   coalesceSize: number,
+  maxGroupBytes: number,
 ): RangeGroup[] {
   if (sorted.length === 0) return []
   const groups: RangeGroup[] = []
@@ -95,9 +107,13 @@ function groupRequests(
   for (let i = 1; i < sorted.length; i++) {
     const req = sorted[i]
     const reqEnd = req.offset + req.length
-    if (req.offset <= groupEnd + coalesceSize) {
+    const nextEnd = Math.max(groupEnd, reqEnd)
+    if (
+      req.offset <= groupEnd + coalesceSize &&
+      nextEnd - groupStart <= maxGroupBytes
+    ) {
       current.push(req)
-      groupEnd = Math.max(groupEnd, reqEnd)
+      groupEnd = nextEnd
     } else {
       groups.push({
         offset: groupStart,
@@ -155,6 +171,7 @@ export const withRangeCoalescing = defineStoreExtension(
     const boundGetRange = store.getRange.bind(store)
 
     const coalesceSize = opts.coalesceSize ?? DEFAULT_COALESCE_SIZE
+    const maxGroupBytes = opts.maxGroupBytes ?? DEFAULT_MAX_GROUP_BYTES
     const onFlush = opts.onFlush
 
     const pending = new Map<AbsolutePath, PendingRequest[]>()
@@ -168,7 +185,7 @@ export const withRangeCoalescing = defineStoreExtension(
       const pathPromises: Promise<void>[] = []
       for (const [path, requests] of work) {
         requests.sort((a, b) => a.offset - b.offset)
-        const groups = groupRequests(requests, coalesceSize)
+        const groups = groupRequests(requests, coalesceSize, maxGroupBytes)
         emitFlush(onFlush, {
           path,
           groupCount: groups.length,

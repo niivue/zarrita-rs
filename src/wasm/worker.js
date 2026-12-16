@@ -19,6 +19,16 @@ function handle(msg) {
           post({ id: msg.id, ok: true })
           return
         }
+        if (msg.type === 'decodeProjected') {
+          const { buffer, stride } = decoder.decodeProjected(
+            msg.spec,
+            new Uint8Array(msg.bytes),
+            msg.elemSize,
+            msg.mapping,
+          )
+          post({ id: msg.id, ok: true, buffer, stride }, [buffer])
+          return
+        }
         const { buffer, stride } = decoder.decode(
           msg.spec,
           new Uint8Array(msg.bytes),

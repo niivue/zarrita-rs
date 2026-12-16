@@ -9,22 +9,30 @@ decodes chunks with Rust compiled to WebAssembly, in a pool of Web Workers
 + import * as zarr from "@niivue/zarrita-rs";
 ```
 
-Or keep your imports and alias the package: `"zarrita": "npm:@niivue/zarrita-rs@^0.1.0"`.
+Or keep your imports and alias the package: `"zarrita": "npm:@niivue/zarrita-rs@^0.7.5-rc.1"`.
 
 ## How it works
 
 The public API, types, stores and store extensions are zarrita.js 0.7.5's own
-code. Only two internals change:
+code, with targeted performance improvements:
 
 1. **Chunk decoding.** When an array's codec chain contains a compressor the
-   wasm core supports (gzip, zlib, zstd or blosc, optionally with
+   wasm core supports (gzip, zlib, zstd, lz4 or blosc, optionally with
    bytes, transpose, shuffle, delta and crc32c), `decode` runs in wasm (for
    gzip/zlib-only arrays, see the `gzip` option below). This includes the
-   inner chunks of sharded arrays. Chunks larger
-   than 64 KiB decoded go to a worker; smaller ones decode on the calling
-   thread. Everything else (shard indexes, strings, bitround, uncompressed arrays,
-   writes) uses zarrita.js's code unchanged.
-2. **Copying chunks into the output** uses a faster typed-array kernel.
+   inner chunks of sharded arrays. Chunks of 64 KiB or more decoded go to a
+   worker; smaller ones (and `/inline` or `workers: 0`) decode straight into
+   the output buffer on the calling thread, using partial-block decompression
+   for Blosc slices and halos. Everything else (shard indexes, strings,
+   bitround, uncompressed arrays, writes) uses zarrita.js's codecs.
+2. **Copying chunks into the output** uses a faster typed-array kernel, and
+   missing chunks with a zero fill value skip the fill copy.
+3. **Remote streaming.** `FetchStore` defaults to HTTP suffix range requests
+   for Zarr v3 shard indexes (with automatic fallback to `HEAD` + `GET`),
+   `withByteCaching` and shard index loading deduplicate concurrent in-flight
+   fetches, `withRangeCoalescing` caps coalesced requests (`maxGroupBytes`,
+   default 4 MiB), and v2 `open` fetches `.zattrs` in parallel with array/group
+   metadata.
 
 Codecs you replace via `zarr.registry.set(...)` are always respected: the wasm
 path only runs for codecs whose registry entry is still the built-in one. No
@@ -34,7 +42,7 @@ path only runs for codecs whose registry entry is still the built-in one. No
 
 When the output is backed by a `SharedArrayBuffer`, workers decode and write
 their part of the result directly into it, so the main thread does no
-decoding or copying at all. This happens when:
+decoding or copying for chunks of 64 KiB or more. This happens when:
 
 - you pass zarrita.js's existing option `zarr.get(arr, sel, { useSharedArrayBuffer: true })`, or
 - you call `configureWasm({ sharedOutput: true })` and the page is
@@ -51,21 +59,21 @@ Measured with esbuild code splitting (as Vite/webpack apps get), gzip -9:
 
 | What a page downloads | zarrita.js | zarrita-rs |
 |---|---:|---:|
-| Library core | 14.5 KB | 18 KB |
-| Reading blosc data | + 204 KB (numcodecs blosc) | + 166 KB (`zarrita.wasm`, all codecs) |
-| Reading zstd data | + 241 KB (numcodecs zstd) | + 166 KB |
-| Reading standalone-lz4 data (legacy) | + 16 KB | + 166 KB (`zarrita.wasm`, shared) |
+| Library core | 14.3 KB | 20.5 KB |
+| Reading blosc data | + 204 KB (numcodecs blosc) | + 108 KB (`zarrita.wasm`, all codecs) |
+| Reading zstd data | + 242 KB (numcodecs zstd) | + 108 KB |
+| Reading standalone-lz4 data (legacy) | + 16 KB | + 108 KB (`zarrita.wasm`, shared) |
 | Reading gzip/zlib data | + 0 (browser built-in) | + 0 by default (see `gzip` option) |
 | Uncompressed data | + 0 | + 0 (wasm is not loaded) |
 
-`zarrita.wasm` is 405 KB raw, 166 KB gzip, 137 KB brotli, and is fetched once
-and shared by all workers. It contains decoders only. Of that, zstd is about
-41 KB gzip; JSON parsing of codec configs and zlib-rs make up most of the rest.
+`zarrita.wasm` is 251 KB raw, 108 KB gzip, 91 KB brotli, and is fetched once
+and shared by all workers. It contains decoders only (zstd, zlib-rs, lz4_flex,
+pure-Rust Blosc with SIMD unshuffle and partial-block decompression).
 By default (`gzip: "auto"`), arrays compressed only with gzip or zlib use the
 browser's built-in decoder, as zarrita.js does, unless `zarrita.wasm` is
 already loaded because another array needed it; then they decode in wasm
 workers for free. `gzip: "wasm"` always uses wasm (about 1.8x faster decoding
-for a 166 KB download); `gzip: "native"` never does.
+for a 108 KB download); `gzip: "native"` never does.
 zarrita.js's codec modules stay in the package as fallbacks and are only
 fetched if the JS path is used.
 
@@ -94,9 +102,9 @@ import * as zarr from "@niivue/zarrita-rs/inline";
 ```
 
 Same API, but the wasm module is embedded in the JavaScript as base64 (in a
-lazily imported chunk, about 220 KB gzip), there is no worker pool, the code
-never refers to its own URL, and there is no numcodecs fallback. blosc and zstd
-stages that cannot take the whole-pipeline fast path (compressed string arrays,
+lazily imported chunk, about 142 KB gzip), there is no worker pool, the code
+never refers to its own URL, and there is no numcodecs fallback. blosc, zstd and
+lz4 stages that cannot take the whole-pipeline fast path (compressed string arrays,
 sharding indexes) still decode in wasm; writing blosc/zstd/lz4 is not
 available. `bun run test` checks both built entries against zarrita.js.
 
@@ -130,7 +138,7 @@ and `wasmUrl` to `configureWasm`.
 
 ```sh
 bun install
-bun run build:wasm  # needs the wasm32-unknown-unknown Rust target and clang (for zstd)
+bun run build:wasm  # needs wasm32-unknown-unknown + clang (zstd); uses wasm-opt if installed
 bun run build       # packages the committed src/wasm/zarrita.wasm
 bun run test        # zarrita.js's own test suite, wasm-path tests, built-entry check
 bun run lint        # Biome and the wasm fingerprint
@@ -148,27 +156,61 @@ from source and runs the tests against that build rather than diffing it.
 
 ## Status
 
-- All 764 zarrita.js 0.7.5 tests pass, plus 10 wasm-path tests (774 total).
+- All 764 zarrita.js 0.7.5 tests pass, plus 29 zarrita-rs tests (793 total).
 - Every fixture array, plus about 300 random slice/step/integer selections,
   reads identically to zarrita.js in all modes (main thread, workers, shared
   output on main thread and in workers).
 - The standalone numcodecs `lz4` codec decodes in wasm (lz4_flex), as does
   blosc's internal lz4.
 - Sharded arrays: inner chunks decode in wasm and, with shared output, are
-  written straight into the result. On a 256^3 int16 volume in 128^3 shards
-  of 32^3 blosc-zstd-bitshuffle chunks (Node, in memory, 2 cores), a full
-  read takes 96 ms (84 ms shared) vs 177 ms in zarrita.js; a 160^3 region 33
-  vs 63 ms; single planes 7-9 vs 10-16 ms.
+  written straight into the result.
+- On real sharded uint16 data with 128^3 blosc+zstd chunks, reads were 1.9-27x
+  faster than zarrita.js; see [Real data](#real-data).
 - Corrupt chunks (truncated, bad checksum) raise a `CodecPipelineError` whose
-  cause says `corrupt chunk data`; only codec options the core lacks (such as
+  cause says `corrupt chunk data`; a chunk that decodes to too few bytes raises
+  a `RangeError`. Only codec options the core lacks (such as
   blosc+snappy) fall back to the JS codecs.
 
-## Trying it on your own data
+### Real data
 
-The `zarrita-compare` app in [niivue/mono](https://github.com/niivue/mono)
-(`apps/zarrita-compare`) has a page that reads any CORS-enabled Zarr URL with
-zarrita.js, zarrita-rs and zarrita-rs with shared output, plus a Node
-benchmark. The native Rust benchmark lives here in `bench/`:
+Two levels of a human heart scan (the "HOA Human Heart" preset in
+`demo/index.html`, hosted on Hugging Face): uint16, 512^3 shards of 128^3
+blosc+zstd chunks with byte shuffle. Read from local copies in Node with default
+workers, median of 5 runs, 2026-12-14:
+
+| Read | zarrita.js (ms) | zarrita-rs (ms) | Speedup |
+|---|---:|---:|---:|
+| 924x615x682, full | 1108 | 242 | 4.6x |
+| 924x615x682, 160^3 region | 103 | 7.4 | 14x |
+| 924x615x682, Z plane | 110 | 4.1 | 27x |
+| 924x615x682, X plane | 204 | 13.3 | 15x |
+| 924x615x682, one 128^3 chunk | 5.6 | 3.0 | 1.9x |
+| 462x308x341, full | 153 | 29.6 | 5.2x |
+
+These times exclude the network, which can dominate remote reads. In
+Chromium 156, over local HTTP, 12 selections of the smaller level and of a uint8
+brain scan read 2.3-3.6x as fast as zarrita.js.
+
+## Comparing with zarrita.js
+
+`demo/` reads the same arrays with zarrita.js 0.7.5 and with this package's
+local build (`dist/`, so run `bun run build` first), and checks that the
+checksums match.
+
+```sh
+cd demo && bun install
+bun run dev     # browser page: any CORS-enabled Zarr URL
+bun run bench   # Node + native Rust on generated data (needs a Rust toolchain)
+```
+
+The page times zarrita.js, zarrita-rs and, because the dev server is
+cross-origin isolated, zarrita-rs with shared output. The benchmark's Rust side
+(`bench/`) writes a 256x256x256 int16 volume as Zarr v3 in five variants (raw,
+gzip, zstd, blosc-lz4 with 64^3 and 32^3 chunks), then times `open`, the full
+array, a 160^3 sub-volume and two orthogonal planes with zarrita.js (`js`),
+zarrita-rs (`js-wasm`) and the native crate single-threaded and with rayon
+(`rust`, `rust-par`), and prints one table with speedups over zarrita.js. To run
+the Rust side alone:
 
 ```sh
 cargo run --release -p zarrita-bench -- gen <dir>      # write the test stores

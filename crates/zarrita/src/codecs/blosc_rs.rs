@@ -5,6 +5,7 @@
 //! zlib and zstd compressors (snappy is not supported).
 
 use crate::{Error, Result};
+use std::cell::RefCell;
 
 const MAX_SPLITS: usize = 16;
 const MIN_BUFFERSIZE: usize = 128;
@@ -13,13 +14,31 @@ const MEMCPYED: u8 = 0x2;
 const DOBITSHUFFLE: u8 = 0x4;
 const DONT_SPLIT: u8 = 0x10;
 const HEADER: usize = 16;
+const MAX_RETAINED_TMP: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    // Reused across blocks/chunks when unshuffling; never allocated for noshuffle.
+    static SCRATCH_TMP: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Corrupt(format!("blosc: {}", msg.into()))
 }
 
+/// Grow `buf` to `len`. Header sizes are untrusted: a failed allocation must be
+/// an error, since aborting would poison the wasm instance for later chunks.
+fn grow(buf: &mut Vec<u8>, len: usize) -> Result<()> {
+    if buf.len() < len {
+        buf.try_reserve(len - buf.len())
+            .map_err(|_| err("chunk too large to allocate"))?;
+        buf.resize(len, 0);
+    }
+    Ok(())
+}
+
 fn u32le(b: &[u8], at: usize) -> Result<usize> {
-    b.get(at..at + 4)
+    at.checked_add(4)
+        .and_then(|end| b.get(at..end))
         .map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize)
         .ok_or_else(|| err("truncated buffer"))
 }
@@ -30,6 +49,23 @@ pub fn decompressed_size(src: &[u8]) -> Result<usize> {
 }
 
 pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let (_, len) = decompress_range_into(src, 0, usize::MAX, 1, &mut out)?;
+    out.truncate(len);
+    Ok(out)
+}
+
+/// Decompress only the Blosc blocks overlapping `[byte_start, byte_end)` into
+/// `out[..win_len]`. Returns `(win_start, win_len)` where `win_start` is a
+/// multiple of `align` (falling back to 0 if `blocksize` is not aligned).
+/// Reuses `out`'s existing initialized bytes without re-zeroing.
+pub fn decompress_range_into(
+    src: &[u8],
+    byte_start: usize,
+    byte_end: usize,
+    align: usize,
+    out: &mut Vec<u8>,
+) -> Result<(usize, usize)> {
     if src.len() < HEADER {
         return Err(err("buffer shorter than header"));
     }
@@ -42,54 +78,91 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
         return Err(err("cbytes larger than buffer"));
     }
     let src = &src[..cbytes];
-    let mut out = vec![0u8; nbytes];
-    if nbytes == 0 {
-        return Ok(out);
+    if byte_end != usize::MAX && byte_end > nbytes {
+        return Err(err("truncated chunk"));
+    }
+    let req_end = byte_end.min(nbytes);
+    if byte_start >= req_end {
+        return Ok((0, 0));
     }
     if flags & MEMCPYED != 0 {
+        let body_end = HEADER
+            .checked_add(nbytes)
+            .ok_or_else(|| err("header overflow"))?;
         let body = src
-            .get(HEADER..HEADER + nbytes)
+            .get(HEADER..body_end)
             .ok_or_else(|| err("truncated memcpyed buffer"))?;
-        out.copy_from_slice(body);
-        return Ok(out);
+        let win_start = if align > 1 {
+            (byte_start / align) * align
+        } else {
+            byte_start
+        };
+        let win_len = req_end - win_start;
+        grow(out, win_len)?;
+        out[..win_len].copy_from_slice(&body[win_start..req_end]);
+        return Ok((win_start, win_len));
     }
-    if blocksize == 0 || typesize == 0 {
+    if blocksize == 0 || blocksize > nbytes || typesize == 0 {
         return Err(err("invalid header"));
     }
     let compformat = (flags & 0xe0) >> 5;
     let leftover = nbytes % blocksize;
     let nblocks = nbytes / blocksize + usize::from(leftover > 0);
     let doshuffle = flags & DOSHUFFLE != 0 && typesize > 1;
-    let mut tmp = vec![0u8; blocksize];
-    for j in 0..nblocks {
-        let is_leftover = j == nblocks - 1 && leftover > 0;
-        let bsize = if is_leftover { leftover } else { blocksize };
-        let dobitshuffle = flags & DOBITSHUFFLE != 0 && bsize >= typesize;
-        let start = u32le(src, HEADER + 4 * j)?;
-        let dest = &mut out[j * blocksize..j * blocksize + bsize];
-        let staged: &mut [u8] = if doshuffle || dobitshuffle {
-            &mut tmp[..bsize]
-        } else {
-            dest
-        };
-        decompress_block(src, start, staged, flags, typesize, compformat, is_leftover)?;
-        if doshuffle {
-            unshuffle(
-                typesize,
-                &tmp[..bsize],
-                &mut out[j * blocksize..j * blocksize + bsize],
-            );
-        } else if dobitshuffle {
-            bitunshuffle(
-                typesize,
-                &tmp[..bsize],
-                &mut out[j * blocksize..j * blocksize + bsize],
-            );
+    let may_bitshuffle = flags & DOBITSHUFFLE != 0;
+
+    let (first_block, last_block) = if align > 1 && !blocksize.is_multiple_of(align) {
+        (0, nblocks - 1)
+    } else {
+        (byte_start / blocksize, (req_end - 1) / blocksize)
+    };
+    let win_start = first_block * blocksize;
+    let win_end = last_block
+        .checked_add(1)
+        .and_then(|b| b.checked_mul(blocksize))
+        .unwrap_or(nbytes)
+        .min(nbytes);
+    let win_len = win_end - win_start;
+    grow(out, win_len)?;
+
+    SCRATCH_TMP.with(|cell| {
+        let mut tmp = cell.borrow_mut();
+        if doshuffle || may_bitshuffle {
+            grow(&mut tmp, blocksize)?;
         }
-    }
-    Ok(out)
+        let res: Result<()> = (first_block..=last_block).try_for_each(|j| {
+            let is_leftover = j == nblocks - 1 && leftover > 0;
+            let bsize = if is_leftover { leftover } else { blocksize };
+            let dobitshuffle = may_bitshuffle && bsize >= typesize;
+            let hdr_off = j
+                .checked_mul(4)
+                .and_then(|x| HEADER.checked_add(x))
+                .ok_or_else(|| err("header overflow"))?;
+            let start = u32le(src, hdr_off)?;
+            let rel = (j - first_block) * blocksize;
+            let dest = &mut out[rel..rel + bsize];
+            let staged = if doshuffle || dobitshuffle {
+                &mut tmp[..bsize]
+            } else {
+                &mut *dest
+            };
+            decompress_block(src, start, staged, flags, typesize, compformat, is_leftover)?;
+            if doshuffle {
+                unshuffle(typesize, &tmp[..bsize], dest);
+            } else if dobitshuffle {
+                bitunshuffle(typesize, &tmp[..bsize], dest);
+            }
+            Ok(())
+        });
+        if tmp.capacity() > MAX_RETAINED_TMP {
+            *tmp = Vec::new();
+        }
+        res
+    })?;
+    Ok((win_start, win_len))
 }
 
+#[inline(never)]
 fn decompress_block(
     src: &[u8],
     mut off: usize,
@@ -102,72 +175,154 @@ fn decompress_block(
     let bsize = out.len();
     let split = flags & DONT_SPLIT == 0
         && typesize <= MAX_SPLITS
+        && bsize.is_multiple_of(typesize)
         && bsize / typesize >= MIN_BUFFERSIZE
         && !is_leftover;
     let nsplits = if split { typesize } else { 1 };
     let neblock = bsize / nsplits;
     for s in 0..nsplits {
         let cb = u32le(src, off)?;
-        off += 4;
+        off = off
+            .checked_add(4)
+            .ok_or_else(|| err("split exceeds buffer"))?;
+        let end = off
+            .checked_add(cb)
+            .ok_or_else(|| err("split exceeds buffer"))?;
         let input = src
-            .get(off..off + cb)
+            .get(off..end)
             .ok_or_else(|| err("split exceeds buffer"))?;
         let dst = &mut out[s * neblock..(s + 1) * neblock];
         if cb == neblock {
             dst.copy_from_slice(input);
         } else {
-            let n =
-                match compformat {
-                    0 => blosclz_decompress(input, dst)?,
-                    1 => lz4_flex::block::decompress_into(input, dst)
-                        .map_err(|e| err(e.to_string()))?,
-                    3 => {
-                        let mut d = flate2::Decompress::new(true);
-                        d.decompress(input, dst, flate2::FlushDecompress::Finish)
-                            .map_err(|e| err(e.to_string()))?;
-                        d.total_out() as usize
-                    }
-                    4 => zstd::bulk::decompress_to_buffer(input, dst)
-                        .map_err(|e| err(e.to_string()))?,
-                    2 => return Err(Error::Unsupported("blosc: snappy compressor".into())),
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "blosc: compressor code {other}"
-                        )));
-                    }
-                };
+            let n = match compformat {
+                0 => blosclz_decompress(input, dst)?,
+                1 => {
+                    lz4_flex::block::decompress_into(input, dst).map_err(|e| err(e.to_string()))?
+                }
+                3 => super::compress::zlib_decompress_to_slice(input, dst)?,
+                4 => super::compress::zstd_decompress_to_slice(input, dst)?,
+                2 => return Err(Error::Unsupported("blosc: snappy compressor".into())),
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "blosc: compressor code {other}"
+                    )));
+                }
+            };
             if n != neblock {
                 return Err(err(format!(
                     "split decompressed to {n} bytes, expected {neblock}"
                 )));
             }
         }
-        off += cb;
+        off = end;
     }
     Ok(())
 }
 
-/// Byte unshuffle (c-blosc `unshuffle_generic`).
-fn unshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn interleave_u8(
+    a: core::arch::wasm32::v128,
+    b: core::arch::wasm32::v128,
+) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+    use core::arch::wasm32::i8x16_shuffle;
+    (
+        i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(a, b),
+        i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(a, b),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn interleave_u16(
+    a: core::arch::wasm32::v128,
+    b: core::arch::wasm32::v128,
+) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+    use core::arch::wasm32::i8x16_shuffle;
+    (
+        i8x16_shuffle::<0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23>(a, b),
+        i8x16_shuffle::<8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31>(a, b),
+    )
+}
+
+/// Byte unshuffle (c-blosc `unshuffle_generic`), with WASM SIMD128 paths for
+/// 2-byte and 4-byte elements.
+pub(crate) fn unshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
+    assert!(typesize > 0);
+    assert!(dst.len() >= src.len());
+    let dst = &mut dst[..src.len()];
     let n = src.len() / typesize;
     let body = n * typesize;
     match typesize {
-        // Specialized loops let the compiler vectorize the common cases.
         2 => {
             let (a, b) = src[..body].split_at(n);
-            for (i, d) in dst[..body].chunks_exact_mut(2).enumerate() {
-                d[0] = a[i];
-                d[1] = b[i];
+            #[allow(unused_mut)]
+            let mut i = 0;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::{v128, v128_load, v128_store};
+                while i + 16 <= n {
+                    let va = v128_load(a.as_ptr().add(i) as *const v128);
+                    let vb = v128_load(b.as_ptr().add(i) as *const v128);
+                    let (lo, hi) = interleave_u8(va, vb);
+                    v128_store(dst.as_mut_ptr().add(i * 2) as *mut v128, lo);
+                    v128_store(dst.as_mut_ptr().add(i * 2 + 16) as *mut v128, hi);
+                    i += 16;
+                }
+            }
+            for (d, (&x, &y)) in dst[i * 2..body]
+                .chunks_exact_mut(2)
+                .zip(a[i..].iter().zip(&b[i..]))
+            {
+                d[0] = x;
+                d[1] = y;
             }
         }
         4 => {
             let (p, q) = (&src[..n], &src[n..2 * n]);
             let (r, s) = (&src[2 * n..3 * n], &src[3 * n..4 * n]);
-            for (i, d) in dst[..body].chunks_exact_mut(4).enumerate() {
-                d[0] = p[i];
-                d[1] = q[i];
-                d[2] = r[i];
-                d[3] = s[i];
+            #[allow(unused_mut)]
+            let mut i = 0;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::{v128, v128_load, v128_store};
+                while i + 16 <= n {
+                    let v0 = v128_load(p.as_ptr().add(i) as *const v128);
+                    let v1 = v128_load(q.as_ptr().add(i) as *const v128);
+                    let v2 = v128_load(r.as_ptr().add(i) as *const v128);
+                    let v3 = v128_load(s.as_ptr().add(i) as *const v128);
+                    let (t0, t1) = interleave_u8(v0, v1);
+                    let (t2, t3) = interleave_u8(v2, v3);
+                    let (o0, o1) = interleave_u16(t0, t2);
+                    let (o2, o3) = interleave_u16(t1, t3);
+                    let base = dst.as_mut_ptr().add(i * 4);
+                    v128_store(base as *mut v128, o0);
+                    v128_store(base.add(16) as *mut v128, o1);
+                    v128_store(base.add(32) as *mut v128, o2);
+                    v128_store(base.add(48) as *mut v128, o3);
+                    i += 16;
+                }
+            }
+            for (k, d) in dst[i * 4..body].chunks_exact_mut(4).enumerate() {
+                let idx = i + k;
+                d[0] = p[idx];
+                d[1] = q[idx];
+                d[2] = r[idx];
+                d[3] = s[idx];
+            }
+        }
+        8 => {
+            let planes: [&[u8]; 8] = std::array::from_fn(|k| &src[k * n..(k + 1) * n]);
+            for (i, d) in dst[..body].chunks_exact_mut(8).enumerate() {
+                d[0] = planes[0][i];
+                d[1] = planes[1][i];
+                d[2] = planes[2][i];
+                d[3] = planes[3][i];
+                d[4] = planes[4][i];
+                d[5] = planes[5][i];
+                d[6] = planes[6][i];
+                d[7] = planes[7][i];
             }
         }
         _ => {
@@ -182,11 +337,29 @@ fn unshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
     dst[body..].copy_from_slice(&src[body..]);
 }
 
+fn bitunshuffle_fixed<const TS: usize>(src: &[u8], dst: &mut [u8], nrow: usize) {
+    let p: [[&[u8]; 8]; TS] = std::array::from_fn(|j| {
+        std::array::from_fn(|k| &src[(j * 8 + k) * nrow..(j * 8 + k + 1) * nrow])
+    });
+    for (b, out) in dst[..nrow * 8 * TS].chunks_exact_mut(8 * TS).enumerate() {
+        let y: [[u8; 8]; TS] = std::array::from_fn(|j| {
+            transpose8(u64::from_le_bytes([
+                p[j][0][b], p[j][1][b], p[j][2][b], p[j][3][b], p[j][4][b], p[j][5][b], p[j][6][b],
+                p[j][7][b],
+            ]))
+            .to_le_bytes()
+        });
+        for bit in 0..8 {
+            for j in 0..TS {
+                out[bit * TS + j] = y[j][bit];
+            }
+        }
+    }
+}
+
 /// Bit unshuffle (bitshuffle's `untrans_bit_elem`). Only whole groups of 8
 /// elements are bit-shuffled; trailing bytes are stored as is.
-///
-/// For each group of 8 elements and each byte position, the 8 bit-plane bytes
-/// form an 8x8 bit matrix; transposing it yields that byte of all 8 elements.
+#[inline(never)]
 fn bitunshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
     let size = src.len() / typesize;
     if !size.is_multiple_of(8) {
@@ -194,18 +367,33 @@ fn bitunshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
         return;
     }
     let nrow = size / 8; // bytes per bit plane
-    for j in 0..typesize {
-        let planes: [&[u8]; 8] =
-            std::array::from_fn(|k| &src[(j * 8 + k) * nrow..(j * 8 + k + 1) * nrow]);
-        for b in 0..nrow {
-            let mut x = 0u64;
-            for (k, p) in planes.iter().enumerate() {
-                x |= (p[b] as u64) << (8 * k);
-            }
-            let y = transpose8(x).to_le_bytes();
-            let base = b * 8 * typesize + j;
-            for (bit, &v) in y.iter().enumerate() {
-                dst[base + bit * typesize] = v;
+    match typesize {
+        1 => bitunshuffle_fixed::<1>(src, dst, nrow),
+        2 => bitunshuffle_fixed::<2>(src, dst, nrow),
+        4 => bitunshuffle_fixed::<4>(src, dst, nrow),
+        8 => bitunshuffle_fixed::<8>(src, dst, nrow),
+        _ => {
+            for j in 0..typesize {
+                let planes: [&[u8]; 8] =
+                    std::array::from_fn(|k| &src[(j * 8 + k) * nrow..(j * 8 + k + 1) * nrow]);
+                #[allow(clippy::needless_range_loop)]
+                for b in 0..nrow {
+                    let x = u64::from_le_bytes([
+                        planes[0][b],
+                        planes[1][b],
+                        planes[2][b],
+                        planes[3][b],
+                        planes[4][b],
+                        planes[5][b],
+                        planes[6][b],
+                        planes[7][b],
+                    ]);
+                    let y = transpose8(x).to_le_bytes();
+                    let base = b * 8 * typesize + j;
+                    for (bit, &v) in y.iter().enumerate() {
+                        dst[base + bit * typesize] = v;
+                    }
+                }
             }
         }
     }
@@ -241,7 +429,7 @@ fn blosclz_decompress(input: &[u8], out: &mut [u8]) -> Result<usize> {
                 loop {
                     let code = *input.get(ip).ok_or_else(bad)?;
                     ip += 1;
-                    len += code as usize;
+                    len = len.checked_add(code as usize).ok_or_else(bad)?;
                     if code != 255 {
                         break;
                     }
@@ -249,7 +437,7 @@ fn blosclz_decompress(input: &[u8], out: &mut [u8]) -> Result<usize> {
             }
             let code = *input.get(ip).ok_or_else(bad)? as usize;
             ip += 1;
-            len += 3;
+            len = len.checked_add(3).ok_or_else(bad)?;
             // `ref = op - ofs - code`, then `ref--` below.
             let mut back = ofs + code;
             if code == 255 && ofs == 31 << 8 {
@@ -259,7 +447,7 @@ fn blosclz_decompress(input: &[u8], out: &mut [u8]) -> Result<usize> {
                 back = ofs + MAX_DISTANCE;
             }
             back += 1;
-            if op + len > out.len() || back > op {
+            if op.checked_add(len).is_none_or(|e| e > out.len()) || back > op {
                 return Err(bad());
             }
             let r = op - back;
@@ -281,7 +469,9 @@ fn blosclz_decompress(input: &[u8], out: &mut [u8]) -> Result<usize> {
             ip += 1;
         } else {
             let n = ctrl + 1;
-            if op + n > out.len() || ip + n > input.len() {
+            if op.checked_add(n).is_none_or(|e| e > out.len())
+                || ip.checked_add(n).is_none_or(|e| e > input.len())
+            {
                 return Err(bad());
             }
             out[op..op + n].copy_from_slice(&input[ip..ip + n]);
@@ -367,6 +557,32 @@ mod tests {
             }
         }
         assert!(cases > 1000);
+    }
+
+    #[test]
+    fn partial_range_matches_full_decompress() {
+        let data: Vec<u8> = (0..2500u32)
+            .flat_map(|i| ((i * 37) ^ (i >> 3)).to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        // clevel 0 is stored uncompressed (MEMCPYED).
+        for clevel in [0, 5] {
+            let c = c_compress(&data, 4, "lz4", 1, clevel, 2048);
+            // Across a block boundary, then inside the short final block.
+            for (start, end) in [(2040, 2068), (data.len() - 28, data.len())] {
+                let (base, len) =
+                    super::decompress_range_into(&c, start, end, 4, &mut out).unwrap();
+                assert!(base <= start && base + len >= end);
+                assert_eq!(&out[start - base..end - base], &data[start..end]);
+            }
+        }
+        // Unaligned align falls back to base 0; out-of-bounds byte_end errors.
+        let c = c_compress(&data, 4, "lz4", 1, 5, 2048);
+        let (base, len) = super::decompress_range_into(&c, 2100, 2112, 3, &mut out).unwrap();
+        assert_eq!(base, 0);
+        assert_eq!(&out[2100..2112], &data[2100..2112]);
+        assert!(len >= 2112);
+        assert!(super::decompress_range_into(&c, 0, data.len() + 4, 4, &mut out).is_err());
     }
 }
 

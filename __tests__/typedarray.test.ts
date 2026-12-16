@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm'
 import { describe, expect, test } from 'vitest'
 
 import {
@@ -30,6 +31,12 @@ describe('BoolArray.constructor', () => {
 			  "length": 5,
 			}
 		`)
+  })
+
+  test('accepts a buffer from another realm', () => {
+    const buffer = runInNewContext('new SharedArrayBuffer(3)')
+    new Uint8Array(buffer).set([1, 0, 1])
+    expect(Array.from(new BoolArray(buffer))).toStrictEqual([true, false, true])
   })
 
   test('new (buffer: ArrayBuffer) -> BoolArray', () => {

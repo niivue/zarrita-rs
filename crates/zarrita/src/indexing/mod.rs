@@ -146,7 +146,11 @@ pub async fn get<T: Element, S: Readable>(
             Ok::<_, Error>((p, bytes))
         })
         .buffer_unordered(opts.concurrency.max(1));
+    let zero_fill = arr.fill_bytes().iter().all(|&b| b == 0);
     while let Some((p, bytes)) = results.try_next().await? {
+        if bytes.is_none() && zero_fill {
+            continue;
+        }
         let chunk = arr.decode_chunk(bytes, None)?;
         copy::set_from_chunk(
             dest,
@@ -195,7 +199,11 @@ pub async fn get_par<T: Element, S: Readable>(
     let dest: &mut [u8] = bytemuck::cast_slice_mut(&mut out.data);
     let ptr = SyncPtr(dest.as_mut_ptr(), dest.len());
     let out_stride = &out.stride;
+    let zero_fill = arr.fill_bytes().iter().all(|&b| b == 0);
     fetched.into_par_iter().try_for_each(|(p, bytes)| {
+        if bytes.is_none() && zero_fill {
+            return Ok(());
+        }
         let chunk = arr.decode_chunk(bytes, None)?;
         // SAFETY: the indexer maps each chunk to a disjoint region of `out`, so
         // concurrent writers never touch the same bytes.

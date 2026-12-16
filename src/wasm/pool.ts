@@ -275,6 +275,11 @@ const canUseWorkers = (): boolean =>
   (config.workerUrl !== undefined || defaultWorkerUrl() !== undefined) &&
   (isNode || typeof Worker !== 'undefined')
 
+/** Whether decoding a chunk of `decodedSize` bytes will dispatch to a worker. */
+export function willUseWorkers(decodedSize: number): boolean {
+  return decodedSize >= config.minWorkerBytes && canUseWorkers()
+}
+
 /**
  * An exact copy of `bytes` in a buffer of its own, safe to transfer. Not
  * `bytes.slice()`: on a Node Buffer that returns a view, and `.buffer` of any
@@ -295,7 +300,7 @@ export async function wasmDecode(
   bytes: Uint8Array,
   decodedSize: number,
 ): Promise<{ buffer: ArrayBuffer; stride: number[] }> {
-  if (decodedSize < config.minWorkerBytes || !canUseWorkers()) {
+  if (!willUseWorkers(decodedSize)) {
     return (await getMainDecoder()).decode(spec, bytes)
   }
   return runOnPool(
@@ -306,8 +311,42 @@ export async function wasmDecode(
 }
 
 /**
+ * Decode one chunk on a worker and pack only its projected sub-region into a
+ * tight ArrayBuffer (for non-SAB worker pools when reading slices or halos).
+ */
+export async function wasmDecodeProjected(
+  spec: string,
+  bytes: Uint8Array,
+  decodedSize: number,
+  elemSize: number,
+  mapping: DecodeTarget['mapping'],
+): Promise<{ buffer: ArrayBuffer; stride: number[] }> {
+  if (!willUseWorkers(decodedSize)) {
+    return (await getMainDecoder()).decodeProjected(
+      spec,
+      bytes,
+      elemSize,
+      mapping,
+    )
+  }
+  return runOnPool(
+    (id, buf) => ({
+      type: 'decodeProjected',
+      id,
+      spec,
+      bytes: buf,
+      elemSize,
+      mapping,
+    }),
+    bytes,
+    () => wasmDecodeProjected(spec, bytes, decodedSize, elemSize, mapping),
+  )
+}
+
+/**
  * Decode one chunk and write its projected region directly into
- * `target.buffer` (a SharedArrayBuffer for worker decodes).
+ * `target.buffer` (a SharedArrayBuffer for worker decodes, or any ArrayBuffer
+ * when decoding on the calling thread).
  */
 export async function wasmDecodeInto(
   spec: string,
@@ -315,11 +354,7 @@ export async function wasmDecodeInto(
   decodedSize: number,
   target: DecodeTarget,
 ): Promise<void> {
-  if (
-    decodedSize < config.minWorkerBytes ||
-    !canUseWorkers() ||
-    !isSharedBuffer(target.buffer)
-  ) {
+  if (!willUseWorkers(decodedSize) || !isSharedBuffer(target.buffer)) {
     ;(await getMainDecoder()).decodeInto(spec, bytes, target)
     return
   }

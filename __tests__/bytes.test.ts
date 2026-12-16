@@ -17,7 +17,8 @@ describe('BytesCodec', () => {
   it('decodes the same buffer identically on repeated reads', () => {
     const codec = BytesCodec.fromConfig({ endian: 'big' }, meta('int32'))
     // A byte cache hands back the same Uint8Array on every hit. See #431.
-    const bytes = new Uint8Array([0, 0, 0, 1, 0, 0, 0, 2])
+    // A Node Buffer, because its `slice()` returns a view, not a copy.
+    const bytes = Buffer.from([0, 0, 0, 1, 0, 0, 0, 2])
 
     const first = Array.from(codec.decode(bytes).data)
     const second = Array.from(codec.decode(bytes).data)
@@ -26,6 +27,22 @@ describe('BytesCodec', () => {
     expect(first).toEqual([1, 2])
     expect(second).toEqual(first)
     expect(third).toEqual(first)
+  })
+
+  it.each(['bool', 'v2:S2'] as const)('never byteswaps %s', (dataType) => {
+    const meta = { dataType, shape: [4], codecs: [] }
+    const bytes = new Uint8Array([1, 0, 0, 0, 1, 1, 0, 0])
+    const codec = new BytesCodec({ endian: 'big' }, meta)
+    const chunk = codec.decode(bytes)
+    expect(new Uint8Array(chunk.data.buffer)).toEqual(bytes)
+    expect(codec.encode(chunk)).toEqual(bytes)
+  })
+
+  it('encodes only the viewed part of a larger buffer', () => {
+    const codec = BytesCodec.fromConfig({ endian: 'little' }, meta('int32'))
+    const data = new Int32Array([7, 1, 2, 7]).subarray(1, 3)
+    const bytes = codec.encode({ data, shape: [2], stride: [1] })
+    expect(Array.from(bytes)).toEqual([1, 0, 0, 0, 2, 0, 0, 0])
   })
 
   it('does not mutate the source array buffer when encoding big-endian', () => {

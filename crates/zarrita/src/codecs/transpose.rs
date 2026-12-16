@@ -1,9 +1,12 @@
 //! `transpose` codec (port of `codecs/transpose.ts`). Decoding is free: it
 //! only changes the chunk's strides, exactly like the TS version.
 
+#![cfg_attr(not(feature = "encode"), allow(dead_code))]
+
 use super::{ArrayToArrayCodec, ChunkMeta, CodecConfig, RawChunk};
 use crate::util::{c_order, f_order, get_strides};
 use crate::{Error, Result};
+#[cfg(feature = "encode")]
 use bytes::Bytes;
 use serde_json::Value;
 
@@ -13,47 +16,51 @@ pub struct TransposeCodec {
 }
 
 impl TransposeCodec {
+    pub fn new(order: Vec<usize>, meta: &ChunkMeta) -> Result<Self> {
+        let rank = meta.shape.len();
+        let mut seen = vec![false; rank];
+        if order.len() != rank
+            || order
+                .iter()
+                .any(|&x| x >= rank || std::mem::replace(&mut seen[x], true))
+        {
+            return Err(Error::invalid_metadata(format!(
+                "Invalid permutation: {order:?}"
+            )));
+        }
+        let elem_size = meta.data_type.byte_size().unwrap_or(1);
+        Ok(Self { order, elem_size })
+    }
+
     pub fn from_config(c: &CodecConfig, meta: &ChunkMeta) -> Result<Self> {
         let rank = meta.shape.len();
         let order = match c.get("order") {
             None => c_order(rank),
             Some(Value::String(s)) if s == "C" => c_order(rank),
             Some(Value::String(s)) if s == "F" => f_order(rank),
-            Some(Value::Array(a)) => {
-                let order: Vec<usize> = a
-                    .iter()
-                    .filter_map(|v| v.as_u64().map(|x| x as usize))
-                    .collect();
-                let mut seen = vec![false; rank];
-                if order.len() != rank
-                    || order
-                        .iter()
-                        .any(|&x| x >= rank || std::mem::replace(&mut seen[x], true))
-                {
-                    return Err(Error::invalid_metadata(format!(
-                        "Invalid permutation: {a:?}"
-                    )));
-                }
-                order
-            }
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect(),
             Some(v) => {
                 return Err(Error::invalid_metadata(format!(
                     "Invalid transpose order: {v}"
                 )));
             }
         };
-        let elem_size = meta.data_type.byte_size().unwrap_or(1);
-        Ok(Self { order, elem_size })
+        Self::new(order, meta)
     }
 }
 
 /// Axis order implied by a stride vector (largest stride first).
+#[cfg(feature = "encode")]
 fn order_of(stride: &[usize]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..stride.len()).collect();
     idx.sort_by(|&a, &b| stride[b].cmp(&stride[a]));
     idx
 }
 
+#[cfg(feature = "encode")]
 #[allow(clippy::needless_range_loop)]
 /// Copy `src` into a new buffer laid out in `order` (TS `convertArrayOrder`).
 fn convert_order(src: &RawChunk, order: &[usize], es: usize) -> RawChunk {
@@ -85,6 +92,7 @@ fn convert_order(src: &RawChunk, order: &[usize], es: usize) -> RawChunk {
 }
 
 impl ArrayToArrayCodec for TransposeCodec {
+    #[cfg(feature = "encode")]
     fn encode(&self, chunk: RawChunk) -> Result<RawChunk> {
         if order_of(&chunk.stride) == self.order {
             return Ok(chunk);
@@ -95,5 +103,9 @@ impl ArrayToArrayCodec for TransposeCodec {
     fn decode(&self, chunk: RawChunk) -> Result<RawChunk> {
         let stride = get_strides(&chunk.shape, &self.order);
         Ok(RawChunk { stride, ..chunk })
+    }
+
+    fn decode_stride(&self, shape: &[usize]) -> Option<Vec<usize>> {
+        Some(get_strides(shape, &self.order))
     }
 }

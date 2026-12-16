@@ -7,6 +7,7 @@ use bytes::Bytes;
 pub struct Crc32cCodec;
 
 impl BytesToBytesCodec for Crc32cCodec {
+    #[cfg(feature = "encode")]
     fn encode(&self, b: Bytes) -> Result<Bytes> {
         let mut v = Vec::with_capacity(b.len() + 4);
         v.extend_from_slice(&b);

@@ -36,7 +36,9 @@ export class BytesCodec<D extends Exclude<DataType, 'v2:object' | 'string'>> {
     configuration: { endian?: 'little' | 'big' } | undefined,
     meta: { dataType: D; shape: number[]; codecs: CodecMetadata[] },
   ) {
-    this.#endian = configuration?.endian
+    // Bool and byte strings have no byte order, whatever the metadata says.
+    const unordered = meta.dataType === 'bool' || /^v2:S/.test(meta.dataType)
+    this.#endian = unordered ? undefined : configuration?.endian
     this.#TypedArray = getCtr(meta.dataType)
     this.#shape = meta.shape
     this.#stride = getStrides(meta.shape, 'C')
@@ -54,7 +56,8 @@ export class BytesCodec<D extends Exclude<DataType, 'v2:object' | 'string'>> {
   }
 
   encode(arr: Chunk<D>): Uint8Array {
-    let bytes = new Uint8Array(arr.data.buffer)
+    const { buffer, byteOffset, byteLength } = arr.data
+    let bytes = new Uint8Array(buffer, byteOffset, byteLength)
     if (LITTLE_ENDIAN_OS && this.#endian === 'big') {
       bytes = bytes.slice()
       byteswapInplace(bytes, bytesPerElement(this.#TypedArray))
@@ -70,7 +73,8 @@ export class BytesCodec<D extends Exclude<DataType, 'v2:object' | 'string'>> {
     if (LITTLE_ENDIAN_OS && this.#endian === 'big') {
       // Copy before swapping so we never mutate the input in place; it
       // may be a shared buffer (e.g. from `withByteCaching`). See #431.
-      bytes = bytes.slice()
+      // Not `slice()`, which on a Node Buffer returns a view.
+      bytes = new Uint8Array(bytes)
       byteswapInplace(bytes, bytesPerElement(this.#TypedArray))
     }
     if (bytes.byteOffset % this.#BYTES_PER_ELEMENT !== 0) {
@@ -78,7 +82,7 @@ export class BytesCodec<D extends Exclude<DataType, 'v2:object' | 'string'>> {
       // their element size. The store may hand back a view into a larger
       // buffer (e.g. a shard's suffix bytes) that doesn't happen to land
       // on such a boundary, so copy into a fresh, aligned buffer.
-      bytes = bytes.slice()
+      bytes = new Uint8Array(bytes)
     }
     return {
       data: new this.#TypedArray(

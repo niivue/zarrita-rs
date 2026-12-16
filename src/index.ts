@@ -26,8 +26,6 @@
 
 // re-export all the storage interface types
 export type * from '@zarrita/storage'
-// re-export fetch store from storage
-export { default as FetchStore } from '@zarrita/storage/fetch'
 // core
 export { registry } from './codecs.js'
 export { create } from './create.js'
@@ -65,6 +63,8 @@ export {
   type FlushReport,
   withRangeCoalescing,
 } from './extension/range-coalescing.js'
+// fetch store (defaults to suffix range requests with HEAD+GET fallback)
+export { FetchStore } from './fetch.js'
 export { Array, Group, Location, root } from './hierarchy.js'
 // internal exports for @zarrita/ndarray
 export { get as _zarrita_internal_get } from './indexing/get.js'

@@ -132,11 +132,4 @@ impl ArrayToBytesCodec for PcodecCodec {
         });
         Ok(out.into())
     }
-
-    #[cfg(not(feature = "encode"))]
-    fn encode(&self, _chunk: RawChunk) -> Result<Bytes> {
-        Err(Error::Unsupported(
-            "pcodec encoding (built without `encode`)".into(),
-        ))
-    }
 }

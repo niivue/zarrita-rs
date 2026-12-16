@@ -95,6 +95,22 @@ describe('withRangeCoalescing', () => {
       expect(inner.getRange).toHaveBeenCalledOnce()
     })
 
+    it('splits contiguous ranges once a group would exceed maxGroupBytes', async () => {
+      const inner = fakeStore()
+      const store = withRangeCoalescing(inner, { maxGroupBytes: 250 })
+
+      await Promise.all(
+        [0, 100, 200].map((offset) =>
+          store.getRange('/data/chunk', { offset, length: 100 }),
+        ),
+      )
+
+      expect(inner.getRange.mock.calls.map((c) => c[1])).toEqual([
+        { offset: 0, length: 200 },
+        { offset: 200, length: 100 },
+      ])
+    })
+
     it('groups requests from different paths independently', async () => {
       const inner = fakeStore()
       const store = withRangeCoalescing(inner)

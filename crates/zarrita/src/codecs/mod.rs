@@ -52,22 +52,68 @@ pub struct ChunkMeta {
 }
 
 pub trait ArrayToArrayCodec: Send + Sync {
+    #[cfg(feature = "encode")]
     fn encode(&self, chunk: RawChunk) -> Result<RawChunk>;
+    #[cfg(not(feature = "encode"))]
+    fn encode(&self, _chunk: RawChunk) -> Result<RawChunk> {
+        Err(Error::Unsupported(
+            "encoding requires the `encode` feature".into(),
+        ))
+    }
     fn decode(&self, chunk: RawChunk) -> Result<RawChunk>;
     /// Metadata seen by the next codec (e.g. transpose permutes the shape).
     fn encoded_meta(&self, meta: &ChunkMeta) -> ChunkMeta {
         meta.clone()
     }
+    /// If decode only changes strides without mutating data (e.g. transpose),
+    /// return the decoded strides for `shape`.
+    fn decode_stride(&self, _shape: &[usize]) -> Option<Vec<usize>> {
+        None
+    }
 }
 
 pub trait ArrayToBytesCodec: Send + Sync {
+    #[cfg(feature = "encode")]
     fn encode(&self, chunk: RawChunk) -> Result<Bytes>;
+    #[cfg(not(feature = "encode"))]
+    fn encode(&self, _chunk: RawChunk) -> Result<Bytes> {
+        Err(Error::Unsupported(
+            "encoding requires the `encode` feature".into(),
+        ))
+    }
     fn decode(&self, bytes: Bytes) -> Result<RawChunk>;
+    /// If decode is an in-place transform on fixed-layout bytes (`BytesCodec`),
+    /// return `(elem_size, shape, stride)`.
+    fn fixed_layout(&self) -> Option<(usize, &[usize], &[usize])> {
+        None
+    }
+    /// Finish decoding an already-allocated byte slice in place (e.g. endian swap).
+    fn decode_inplace(&self, _bytes: &mut [u8]) {}
 }
 
 pub trait BytesToBytesCodec: Send + Sync {
+    #[cfg(feature = "encode")]
     fn encode(&self, bytes: Bytes) -> Result<Bytes>;
+    #[cfg(not(feature = "encode"))]
+    fn encode(&self, _bytes: Bytes) -> Result<Bytes> {
+        Err(Error::Unsupported(
+            "encoding requires the `encode` feature".into(),
+        ))
+    }
     fn decode(&self, bytes: Bytes) -> Result<Bytes>;
+    /// Optional fast path: decode at least `[byte_start, byte_end)` (with the
+    /// returned `win_start` aligned to `align`) into `out[..win_len]`,
+    /// returning `Some(Ok((win_start, win_len)))`.
+    fn decode_range_into(
+        &self,
+        _src: &[u8],
+        _byte_start: usize,
+        _byte_end: usize,
+        _align: usize,
+        _out: &mut Vec<u8>,
+    ) -> Option<Result<(usize, usize)>> {
+        None
+    }
 }
 
 pub enum Codec {
@@ -152,6 +198,9 @@ pub struct CodecPipeline {
     array_to_array: Vec<Named<Box<dyn ArrayToArrayCodec>>>,
     array_to_bytes: Named<Box<dyn ArrayToBytesCodec>>,
     bytes_to_bytes: Vec<Named<Box<dyn BytesToBytesCodec>>>,
+    /// Known decoded element strides + element byte size when every array-to-array
+    /// stage is stride-only (e.g. `bytes` + optional `transpose`).
+    fixed_stride: Option<(usize, Vec<usize>)>,
 }
 
 fn step_err(
@@ -170,6 +219,49 @@ fn step_err(
 }
 
 impl CodecPipeline {
+    /// Build a pipeline directly from pre-instantiated codecs without touching
+    /// the JSON registry (used by the wasm decode core to drop `serde_json`).
+    pub fn from_parts(
+        meta: &ChunkMeta,
+        array_to_array: Vec<(String, Box<dyn ArrayToArrayCodec>)>,
+        array_to_bytes: Option<(String, Box<dyn ArrayToBytesCodec>)>,
+        bytes_to_bytes: Vec<(String, Box<dyn BytesToBytesCodec>)>,
+    ) -> Result<Self> {
+        let mut current = meta.clone();
+        for (_, c) in &array_to_array {
+            current = c.encoded_meta(&current);
+        }
+        let array_to_bytes = match array_to_bytes {
+            Some(c) => c,
+            None => {
+                if current.data_type.byte_size().is_none() {
+                    return Err(Error::invalid_metadata(format!(
+                        "Cannot encode {} to bytes without a codec",
+                        current.data_type
+                    )));
+                }
+                let c: Box<dyn ArrayToBytesCodec> = Box::new(BytesCodec::new(None, &current)?);
+                ("bytes".to_string(), c)
+            }
+        };
+        let fixed_stride = array_to_bytes
+            .1
+            .fixed_layout()
+            .and_then(|(es, shape, stride)| {
+                let mut cur = stride.to_vec();
+                for (_, c) in array_to_array.iter().rev() {
+                    cur = c.decode_stride(shape)?;
+                }
+                Some((es, cur))
+            });
+        Ok(Self {
+            array_to_array,
+            array_to_bytes,
+            bytes_to_bytes,
+            fixed_stride,
+        })
+    }
+
     pub fn new(meta: &ChunkMeta, codecs: &[CodecMetadata]) -> Result<Self> {
         let registry = REGISTRY.read().unwrap();
         let empty = Map::new();
@@ -190,24 +282,38 @@ impl CodecPipeline {
                 Codec::BytesToBytes(c) => bytes_to_bytes.push((cm.name.clone(), c)),
             }
         }
-        let array_to_bytes = match array_to_bytes {
-            Some(c) => c,
-            None => {
-                if current.data_type.byte_size().is_none() {
-                    return Err(Error::invalid_metadata(format!(
-                        "Cannot encode {} to bytes without a codec",
-                        current.data_type
-                    )));
-                }
-                let c: Box<dyn ArrayToBytesCodec> = Box::new(BytesCodec::new(None, &current)?);
-                ("bytes".to_string(), c)
-            }
+        Self::from_parts(meta, array_to_array, array_to_bytes, bytes_to_bytes)
+    }
+
+    /// Decoded element strides when known statically (no data-mutating array-to-array stages).
+    pub fn fixed_stride(&self) -> Option<&[usize]> {
+        self.fixed_stride.as_ref().map(|(_, s)| s.as_slice())
+    }
+
+    /// Fast decode path directly into a reusable output buffer, supporting
+    /// partial-block decompression (e.g. Blosc) for `[byte_start, byte_end)`.
+    /// Returns `Ok(None)` when the pipeline needs the full multi-stage `decode`.
+    pub fn decode_range_into(
+        &self,
+        src: &[u8],
+        byte_start: usize,
+        byte_end: usize,
+        out: &mut Vec<u8>,
+        chunk_path: Option<&str>,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some((elem_size, _)) = &self.fixed_stride else {
+            return Ok(None);
         };
-        Ok(Self {
-            array_to_array,
-            array_to_bytes,
-            bytes_to_bytes,
-        })
+        if self.bytes_to_bytes.len() != 1 {
+            return Ok(None);
+        }
+        let (name, codec) = &self.bytes_to_bytes[0];
+        let Some(res) = codec.decode_range_into(src, byte_start, byte_end, *elem_size, out) else {
+            return Ok(None);
+        };
+        let (win_start, win_len) = res.map_err(step_err(Direction::Decode, name, chunk_path))?;
+        self.array_to_bytes.1.decode_inplace(&mut out[..win_len]);
+        Ok(Some((win_start, win_len)))
     }
 
     pub fn decode(&self, mut bytes: Bytes, chunk_path: Option<&str>) -> Result<RawChunk> {

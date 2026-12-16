@@ -1522,7 +1522,6 @@ name = "zarrita-rs"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "serde_json",
  "zarrita",
 ]
 

@@ -190,3 +190,28 @@ test('create nodes via groups', async () => {
   expect(android).toBeInstanceOf(zarr.Array)
   expect(android.path).toBe('/marvin/android')
 })
+
+test('partial writes through an unnormalized Location keep existing data', async () => {
+  const loc = new zarr.Location(new Map<string, Uint8Array>(), '/a/../b')
+  const arr = await zarr.create(loc, {
+    dtype: 'uint8',
+    shape: [4],
+    chunkShape: [4],
+  })
+  await zarr.set(arr, null, 1)
+  await zarr.set(arr, [0], 9)
+  expect([...(await zarr.get(arr)).data]).toEqual([9, 1, 1, 1])
+})
+
+test('rejects separators that could escape the store, before writing metadata', async () => {
+  const store = new Map<string, Uint8Array>()
+  await expect(
+    zarr.create(store, {
+      dtype: 'uint8',
+      shape: [1],
+      chunkShape: [1],
+      chunkSeparator: '/../../' as '/',
+    }),
+  ).rejects.toThrow('separator')
+  expect(store.size).toBe(0) // an existing array there must survive
+})

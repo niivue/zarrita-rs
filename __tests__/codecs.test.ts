@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { ShuffleCodec } from '../src/codecs/shuffle.js'
+import { VLenUTF8 } from '../src/codecs/vlen-utf8.js'
+
+describe('vlen-utf8', () => {
+  it('decodes a view that starts inside a larger buffer', () => {
+    // As when a chunk is sliced out of a merged range response.
+    const buffer = new Uint8Array([9, 9, 9, 9, 1, 0, 0, 0, 2, 0, 0, 0, 65, 66])
+    const { data } = new VLenUTF8([1]).decode(buffer.subarray(4))
+    expect(data).toStrictEqual(['AB'])
+  })
+})
 
 describe('shuffle', () => {
   it('roundtrips with elementSize=4', () => {
