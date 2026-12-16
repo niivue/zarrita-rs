@@ -9,11 +9,6 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-default = []
-# Not in the npm package for now (the JS side has no pcodec entry).
-pcodec = ["zarrita/pcodec"]
-
 [dependencies]
 zarrita = { path = "../zarrita", default-features = false }
 bytes.workspace = true

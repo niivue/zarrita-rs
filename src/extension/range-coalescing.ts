@@ -110,7 +110,8 @@ function groupRequests(
     const nextEnd = Math.max(groupEnd, reqEnd)
     if (
       req.offset <= groupEnd + coalesceSize &&
-      nextEnd - groupStart <= maxGroupBytes
+      // A range inside the group adds no bytes, even past the cap.
+      (reqEnd <= groupEnd || nextEnd - groupStart <= maxGroupBytes)
     ) {
       current.push(req)
       groupEnd = nextEnd
@@ -184,7 +185,8 @@ export const withRangeCoalescing = defineStoreExtension(
 
       const pathPromises: Promise<void>[] = []
       for (const [path, requests] of work) {
-        requests.sort((a, b) => a.offset - b.offset)
+        // Longest first among equal offsets, so same-offset prefixes join its group.
+        requests.sort((a, b) => a.offset - b.offset || b.length - a.length)
         const groups = groupRequests(requests, coalesceSize, maxGroupBytes)
         emitFlush(onFlush, {
           path,

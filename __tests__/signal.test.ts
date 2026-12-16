@@ -222,6 +222,27 @@ describe('FetchStore suffix range default and fallback', () => {
     expect(Array.from(res ?? [])).toEqual([50, 60])
   })
 
+  it('falls back on a rejected suffix range, not on a transient error', async () => {
+    const calls: string[] = []
+    let status = 503
+    const store = new zarr.FetchStore('https://no-suffix.test/s.zarr', {
+      async fetch(req) {
+        const range = req.headers.get('range')
+        calls.push(range ?? req.method)
+        if (range === 'bytes=-2') return new Response(null, { status })
+        if (req.method === 'HEAD') {
+          return new Response(null, { headers: { 'Content-Length': '6' } })
+        }
+        return new Response(new Uint8Array([50, 60]), { status: 206 })
+      },
+    })
+    await expect(store.getRange('/c/0', { suffixLength: 2 })).rejects.toThrow()
+    status = 416
+    const res = await store.getRange('/c/0', { suffixLength: 2 })
+    expect(Array.from(res ?? [])).toEqual([50, 60])
+    expect(calls).toEqual(['bytes=-2', 'bytes=-2', 'HEAD', 'bytes=4-5'])
+  })
+
   it('slices trailing bytes when server responds 200 OK to a suffix range', async () => {
     const payload = new Uint8Array([10, 20, 30, 40, 50, 60])
     const store = new zarr.FetchStore('https://example.test/s.zarr', {

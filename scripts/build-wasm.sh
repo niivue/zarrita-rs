@@ -1,7 +1,6 @@
 #!/bin/sh
-# Build src/wasm/zarrita.wasm. CI rebuilds it and fails if the committed file
-# differs, so the output must not depend on the machine: path prefixes that
-# name a home directory are remapped to fixed ones.
+# Build src/wasm/zarrita.wasm. Path prefixes that name a home directory are
+# remapped to fixed ones, so the output does not depend on the machine.
 set -eu
 cd "$(dirname "$0")/.."
 sysroot=$(rustc --print sysroot)
@@ -14,8 +13,14 @@ fi
 export RUSTFLAGS="-C target-feature=+simd128,+bulk-memory --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$PWD=/build"
 export CFLAGS_wasm32_unknown_unknown="-msimd128 -mbulk-memory -O3 -ffunction-sections -fdata-sections -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$PWD=/build"
 cargo build -p zarrita-rs --target wasm32-unknown-unknown --profile wasm
-cp target/wasm32-unknown-unknown/wasm/zarrita_rs.wasm src/wasm/zarrita.wasm
+out=target/wasm32-unknown-unknown/wasm/zarrita_rs.wasm
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt "--remove-exports=rust_zstd_wasm_shim_*" -O3 --enable-simd --enable-bulk-memory --dce --remove-unused-module-elements src/wasm/zarrita.wasm -o src/wasm/zarrita.wasm
+  # Optimized beside the build, so a failing wasm-opt leaves src/wasm untouched.
+  # --remove-exports needs a recent binaryen (120 lacks it; 132 and 134 work).
+  wasm-opt "--remove-exports=rust_zstd_wasm_shim_*" -O3 --enable-simd --enable-bulk-memory --dce --remove-unused-module-elements "$out" -o "$out.opt"
+  out=$out.opt
+else
+  echo "build-wasm: wasm-opt not found, src/wasm/zarrita.wasm is not optimized" >&2
 fi
+cp "$out" src/wasm/zarrita.wasm
 node scripts/wasm-fingerprint.mjs --write

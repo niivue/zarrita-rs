@@ -1,4 +1,4 @@
-import type { AbsolutePath, RangeQuery } from '@zarrita/storage'
+import type { AbsolutePath, GetOptions, RangeQuery } from '@zarrita/storage'
 import { dedupeInflight, type InflightEntry } from '../util.js'
 import { defineStoreExtension } from './define.js'
 
@@ -47,13 +47,18 @@ const defaultKeyFor: CacheKeyFor = (path, range) => {
   return `${path}\0r:${range.offset}:${range.length}`
 }
 
+// Paths written through any wrapper on a cache. Shared, since wrappers may
+// share a cache and a write through one must not leave another reading stale.
+const writtenByCache = new WeakMap<ByteCache, Set<string>>()
+
 /**
  * Wrap a store with a byte cache. Both `get()` and `getRange()` are
  * intercepted; the optional {@linkcode CacheKeyFor} policy decides whether
  * and how each call is keyed, and the optional `cache` container decides
  * where the bytes live and how they're evicted.
  *
- * Writes do not update the cache, so a key read before a `set` stays stale.
+ * Calling `set` bypasses caching for that path on all wrappers sharing this
+ * cache for its lifetime, even if the write fails or is cancelled.
  *
  * The two knobs are independent:
  *
@@ -95,45 +100,64 @@ export const withByteCaching = defineStoreExtension(
   (inner, opts: { cache?: ByteCache; keyFor?: CacheKeyFor } = {}) => {
     const cache = opts.cache ?? new Map<string, Uint8Array | undefined>()
     const keyFor = opts.keyFor ?? defaultKeyFor
+    const written = writtenByCache.get(cache) ?? new Set<string>()
+    writtenByCache.set(cache, written)
     const innerGetRange = inner.getRange?.bind(inner)
+    const innerSet = (
+      inner as { set?: (...a: unknown[]) => unknown }
+    ).set?.bind(inner)
     const inflight = new Map<string, InflightEntry<Uint8Array | undefined>>()
 
-    function fetchCached(
-      k: string,
-      signal: AbortSignal | undefined,
-      run: (innerSignal: AbortSignal) => Promise<Uint8Array | undefined>,
+    async function fetchCached(
+      path: AbsolutePath,
+      range: RangeQuery | undefined,
+      options: GetOptions | undefined,
+      read: (options?: GetOptions) => Promise<Uint8Array | undefined>,
     ): Promise<Uint8Array | undefined> {
-      if (signal?.aborted) return Promise.reject(signal.reason)
-      if (cache.has(k)) return Promise.resolve(cache.get(k))
-      return dedupeInflight(inflight, k, signal, run, (value) =>
-        cache.set(k, value),
+      const signal = options?.signal
+      signal?.throwIfAborted()
+      // A written path skips the cache, like a path `keyFor` declines.
+      const k = written.has(path) ? undefined : keyFor(path, range)
+      if (k === undefined) return read(options)
+      if (cache.has(k)) return cache.get(k)
+      return dedupeInflight(
+        inflight,
+        k,
+        signal,
+        async (signal) => read({ ...options, signal }),
+        (value) => {
+          if (!written.has(path)) cache.set(k, value)
+        },
       )
     }
 
     return {
-      async get(path, options) {
-        const k = keyFor(path)
-        if (k === undefined) return inner.get(path, options)
-        return fetchCached(k, options?.signal, async (signal) =>
-          inner.get(path, options ? { ...options, signal } : { signal }),
+      get(path, options) {
+        return fetchCached(path, undefined, options, (opts) =>
+          inner.get(path, opts),
         )
       },
       // Only install the getRange override when the inner store actually
       // supports it; otherwise the Proxy delegates the missing method
       // straight through to the inner, which handles the error.
       ...(innerGetRange && {
-        async getRange(path, range, options) {
-          const k = keyFor(path, range)
-          if (k === undefined) return innerGetRange(path, range, options)
-          return fetchCached(k, options?.signal, async (signal) =>
-            innerGetRange(
-              path,
-              range,
-              options ? { ...options, signal } : { signal },
-            ),
+        getRange(path, range, options) {
+          return fetchCached(path, range, options, (opts) =>
+            innerGetRange(path, range, opts),
           )
         },
       }),
+      // Typed as `object`: the wrapper keeps the inner store's `set` type,
+      // and a read-only store does not look writable.
+      ...(innerSet &&
+        ({
+          // A lazy write can run once per `then`. Leave its handle untouched.
+          // ponytail: one string per written path, revisit for long-lived bulk writers.
+          set(path: AbsolutePath, ...args: unknown[]) {
+            written.add(path)
+            return innerSet(path, ...args)
+          },
+        } as object)),
     }
   },
 )
