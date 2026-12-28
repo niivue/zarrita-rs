@@ -4,19 +4,70 @@
 // Compression levels are only read when encoding.
 #![cfg_attr(not(feature = "encode"), allow(dead_code))]
 
-use super::{BytesToBytesCodec, CodecConfig, config_i64};
+use super::{BytesToBytesCodec, CodecConfig, config_i64, grow_buf};
 use crate::{Error, Result};
 use bytes::Bytes;
 use std::cell::RefCell;
-use std::io::Read;
 #[cfg(feature = "encode")]
 use std::io::Write;
+
+type DecompressEx = unsafe extern "C" fn(
+    *mut libdeflate_sys::libdeflate_decompressor,
+    *const std::ffi::c_void,
+    usize,
+    *mut std::ffi::c_void,
+    usize,
+    *mut usize,
+    *mut usize,
+) -> libdeflate_sys::libdeflate_result;
+
+struct Libdeflate(*mut libdeflate_sys::libdeflate_decompressor);
+
+impl Libdeflate {
+    fn new() -> Self {
+        let p = unsafe { libdeflate_sys::libdeflate_alloc_decompressor() };
+        assert!(!p.is_null(), "libdeflate_alloc_decompressor failed");
+        Self(p)
+    }
+
+    /// Returns `(bytes read, bytes written)`.
+    fn run(
+        &mut self,
+        decompress: DecompressEx,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> std::result::Result<(usize, usize), u32> {
+        let (mut read, mut written) = (0, 0);
+        // SAFETY: both buffers are valid for the lengths passed.
+        let rc = unsafe {
+            decompress(
+                self.0,
+                src.as_ptr().cast(),
+                src.len(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                &mut read,
+                &mut written,
+            )
+        };
+        if rc == libdeflate_sys::libdeflate_result_LIBDEFLATE_SUCCESS {
+            Ok((read, written))
+        } else {
+            Err(rc)
+        }
+    }
+}
+
+impl Drop for Libdeflate {
+    fn drop(&mut self) {
+        unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0) };
+    }
+}
 
 thread_local! {
     static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
         RefCell::new(zstd::zstd_safe::DCtx::create());
-    static ZLIB_DECOMPRESS: RefCell<flate2::Decompress> =
-        RefCell::new(flate2::Decompress::new(true));
+    static LIBDEFLATE: RefCell<Libdeflate> = RefCell::new(Libdeflate::new());
 }
 
 pub(crate) fn zstd_decompress_to_slice(src: &[u8], dst: &mut [u8]) -> Result<usize> {
@@ -28,17 +79,14 @@ pub(crate) fn zstd_decompress_to_slice(src: &[u8], dst: &mut [u8]) -> Result<usi
 }
 
 pub(crate) fn zlib_decompress_to_slice(src: &[u8], dst: &mut [u8]) -> Result<usize> {
-    ZLIB_DECOMPRESS.with(|c| {
-        let mut d = c.borrow_mut();
-        d.reset(true);
-        let status = d
-            .decompress(src, dst, flate2::FlushDecompress::Finish)
-            .map_err(other)?;
-        if status != flate2::Status::StreamEnd {
-            return Err(other("zlib: incomplete stream"));
-        }
-        Ok(d.total_out() as usize)
-    })
+    LIBDEFLATE
+        .with_borrow_mut(|d| d.run(libdeflate_sys::libdeflate_zlib_decompress_ex, src, dst))
+        .map(|(_, written)| written)
+        .map_err(inflate_err)
+}
+
+fn inflate_err(rc: u32) -> Error {
+    other(format!("inflate: libdeflate error {rc}"))
 }
 
 fn other(e: impl std::fmt::Display) -> Error {
@@ -58,6 +106,92 @@ impl GzipCodec {
         }
     }
 }
+
+/// Deflate expands at most 1032x.
+fn max_inflated(src: &[u8]) -> usize {
+    src.len().saturating_mul(1032)
+}
+
+/// First output size to try. Bounded by what `src` can hold, so that a damaged
+/// chunk cannot grow wasm memory, which never shrinks.
+fn inflate_hint(src: &[u8], expected_len: Option<usize>) -> usize {
+    expected_len
+        .unwrap_or(src.len().saturating_mul(4).max(4096))
+        .min(max_inflated(src))
+        .min(MAX_PREALLOC)
+}
+
+fn gzip_decompress_into(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: Option<usize>,
+) -> Result<usize> {
+    // The trailer holds the size of the last member, mod 2^32.
+    let hint = src.last_chunk::<4>().map_or(0, |size| {
+        let size = u32::from_le_bytes(*size) as usize;
+        let cap = expected_len.unwrap_or(src.len().saturating_mul(16).max(64 * 1024));
+        size.min(inflate_hint(src, Some(cap)))
+    });
+    let (mut read, mut written) = (0, 0);
+    // Gzip allows concatenated members.
+    loop {
+        let (r, w) = inflate(
+            libdeflate_sys::libdeflate_gzip_decompress_ex,
+            &src[read..],
+            out,
+            written,
+            hint,
+            expected_len,
+        )?;
+        read += r;
+        written += w;
+        if read == src.len() {
+            return Ok(written);
+        }
+    }
+}
+
+fn zlib_decompress_into(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: Option<usize>,
+) -> Result<usize> {
+    let hint = inflate_hint(src, expected_len);
+    let decompress = libdeflate_sys::libdeflate_zlib_decompress_ex;
+    inflate(decompress, src, out, 0, hint, expected_len).map(|(_, written)| written)
+}
+
+/// Inflate one stream into `out[at..]`, retrying with more room when `hint`
+/// was too small: first the rest of `expected_len`, then growing. Returns `(bytes read, bytes written)`.
+fn inflate(
+    decompress: DecompressEx,
+    src: &[u8],
+    out: &mut Vec<u8>,
+    at: usize,
+    hint: usize,
+    expected_len: Option<usize>,
+) -> Result<(usize, usize)> {
+    let max = max_inflated(src);
+    let expected = expected_len.unwrap_or(0).saturating_sub(at).min(max);
+    let mut room = hint.saturating_sub(at);
+    loop {
+        grow_buf(out, at.saturating_add(room))?;
+        match LIBDEFLATE.with_borrow_mut(|d| d.run(decompress, src, &mut out[at..at + room])) {
+            Err(libdeflate_sys::libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE) if room < max => {
+                if room < expected {
+                    room = expected;
+                    // The final size: do not let the Vec double instead.
+                    out.try_reserve_exact((at + room).saturating_sub(out.len()))
+                        .map_err(other)?;
+                } else {
+                    room = room.saturating_mul(4).clamp(4096, max.max(4096));
+                }
+            }
+            res => return res.map_err(inflate_err),
+        }
+    }
+}
+
 impl BytesToBytesCodec for GzipCodec {
     #[cfg(feature = "encode")]
     fn encode(&self, b: Bytes) -> Result<Bytes> {
@@ -66,17 +200,21 @@ impl BytesToBytesCodec for GzipCodec {
         Ok(e.finish().map_err(other)?.into())
     }
     fn decode(&self, b: Bytes) -> Result<Bytes> {
-        // gzip trailer holds the uncompressed size (mod 2^32): use a capped hint to presize.
-        let max_hint = b.len().saturating_mul(16).max(64 * 1024);
-        let hint = b
-            .len()
-            .checked_sub(4)
-            .map(|i| (u32::from_le_bytes(b[i..].try_into().unwrap()) as usize).min(max_hint));
-        let mut out = Vec::with_capacity(hint.unwrap_or_else(|| b.len().saturating_mul(4)));
-        flate2::read::MultiGzDecoder::new(&b[..])
-            .read_to_end(&mut out)
-            .map_err(other)?;
+        let mut out = Vec::new();
+        let n = gzip_decompress_into(&b, &mut out, None)?;
+        out.truncate(n);
         Ok(out.into())
+    }
+    fn decode_range_into_hint(
+        &self,
+        src: &[u8],
+        _byte_start: usize,
+        _byte_end: usize,
+        _align: usize,
+        expected_len: Option<usize>,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(usize, usize)>> {
+        Some(gzip_decompress_into(src, out, expected_len).map(|n| (0, n)))
     }
 }
 
@@ -102,40 +240,27 @@ impl BytesToBytesCodec for ZlibCodec {
         Ok(e.finish().map_err(other)?.into())
     }
     fn decode(&self, b: Bytes) -> Result<Bytes> {
-        let mut out = Vec::with_capacity(b.len().saturating_mul(4));
-        ZLIB_DECOMPRESS.with(|c| {
-            let mut d = c.borrow_mut();
-            d.reset(true);
-            let mut in_pos = 0;
-            loop {
-                if out.len() == out.capacity() {
-                    out.reserve(out.capacity().max(4096));
-                }
-                let before_in = d.total_in() as usize;
-                let before_out = out.len();
-                let status = d
-                    .decompress_vec(&b[in_pos..], &mut out, flate2::FlushDecompress::None)
-                    .map_err(other)?;
-                in_pos = d.total_in() as usize;
-                match status {
-                    flate2::Status::StreamEnd => break,
-                    flate2::Status::Ok => {}
-                    flate2::Status::BufError => {
-                        if in_pos == before_in && out.len() == before_out {
-                            return Err(other("zlib: truncated stream"));
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
+        let mut out = Vec::new();
+        let n = zlib_decompress_into(&b, &mut out, None)?;
+        out.truncate(n);
         Ok(out.into())
+    }
+    fn decode_range_into_hint(
+        &self,
+        src: &[u8],
+        _byte_start: usize,
+        _byte_end: usize,
+        _align: usize,
+        expected_len: Option<usize>,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(usize, usize)>> {
+        Some(zlib_decompress_into(src, out, expected_len).map(|n| (0, n)))
     }
 }
 
-/// Cap single-shot Zstd preallocation so a corrupt content-size header falls
+/// Cap single-shot preallocation so a corrupt content-size header falls
 /// back to streaming decompression instead of OOMing.
-const MAX_ZSTD_PREALLOC: usize = 64 * 1024 * 1024;
+const MAX_PREALLOC: usize = 64 * 1024 * 1024;
 
 /// Return the decoded size if `src` is a single Zstd frame with a reasonable
 /// declared content size; multi-frame or oversized inputs return `None`.
@@ -144,7 +269,7 @@ fn zstd_single_frame_size(src: &[u8]) -> Option<usize> {
         return None;
     };
     let cap = usize::try_from(n).ok()?;
-    if cap > MAX_ZSTD_PREALLOC {
+    if cap > MAX_PREALLOC {
         return None;
     }
     if zstd::zstd_safe::find_frame_compressed_size(src) != Ok(src.len()) {
@@ -195,21 +320,25 @@ impl BytesToBytesCodec for ZstdCodec {
         _align: usize,
         out: &mut Vec<u8>,
     ) -> Option<Result<(usize, usize)>> {
-        let cap = zstd_single_frame_size(src)?;
-        if out.len() < cap {
-            if out.try_reserve(cap - out.len()).is_err() {
-                return Some(Err(other("zstd: chunk too large to allocate")));
+        if let Some(cap) = zstd_single_frame_size(src) {
+            if let Err(e) = grow_buf(out, cap) {
+                return Some(Err(e));
             }
-            out.resize(cap, 0);
+            return Some(
+                zstd_decompress_to_slice(src, &mut out[..cap]).and_then(|written| {
+                    if written != cap {
+                        Err(other("zstd: decoded size mismatch"))
+                    } else {
+                        Ok((0, written))
+                    }
+                }),
+            );
         }
+        out.clear();
         Some(
-            zstd_decompress_to_slice(src, &mut out[..cap]).and_then(|written| {
-                if written != cap {
-                    Err(other("zstd: decoded size mismatch"))
-                } else {
-                    Ok((0, written))
-                }
-            }),
+            zstd::stream::copy_decode(src, &mut *out)
+                .map_err(other)
+                .map(|()| (0, out.len())),
         )
     }
 }
@@ -224,12 +353,7 @@ fn lz4_decompress_into(src: &[u8], out: &mut Vec<u8>) -> Result<usize> {
     if n > block.len().saturating_mul(255) {
         return Err(other("lz4: size header exceeds block"));
     }
-    if out.len() < n {
-        // Fallible: an aborting allocation would trap the wasm instance for later chunks.
-        out.try_reserve(n - out.len())
-            .map_err(|_| other("lz4: chunk too large to allocate"))?;
-        out.resize(n, 0);
-    }
+    grow_buf(out, n)?;
     let written = lz4_flex::block::decompress_into(block, &mut out[..n]).map_err(other)?;
     if written != n {
         return Err(other("lz4: decoded size mismatch"));
@@ -305,12 +429,102 @@ mod tests {
             codec.decode(Bytes::from(combined.clone())).unwrap(),
             expected
         );
-        // decode_range_into must decline multi-frame inputs so the pipeline falls back to decode().
+        // decode_range_into streams multi-frame inputs directly into scratch.
         let mut scratch = Vec::new();
-        assert!(
-            codec
-                .decode_range_into(&combined, 0, usize::MAX, 1, &mut scratch)
-                .is_none()
+        let (base, len) = codec
+            .decode_range_into(&combined, 0, usize::MAX, 1, &mut scratch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(base, 0);
+        assert_eq!(&scratch[..len], expected.as_slice());
+    }
+
+    #[test]
+    fn gzip_zlib_fallbacks_and_multistage_decode() {
+        use crate::codecs::{ChunkMeta, CodecPipeline};
+        use crate::dtype::DataType;
+        use serde_json::json;
+
+        // Concatenated gzip members must decode via the streaming fallback.
+        let gz = GzipCodec::from_config(&CodecConfig::new());
+        let a = Bytes::from_static(b"member-one-payload");
+        let b = Bytes::from_static(b"member-two-payload");
+        let mut multi = gz.encode(a.clone()).unwrap().to_vec();
+        multi.extend_from_slice(&gz.encode(b.clone()).unwrap());
+        assert_eq!(
+            gz.decode(multi.into()).unwrap(),
+            [a.as_ref(), b.as_ref()].concat()
         );
+
+        // More output than the first guess: zlib retries with a larger buffer.
+        let zl = ZlibCodec::from_config(&CodecConfig::new());
+        let zeros = Bytes::from(vec![0u8; 300_000]);
+        assert_eq!(zl.decode(zl.encode(zeros.clone()).unwrap()).unwrap(), zeros);
+
+        // A known size bounds the retry: no more is allocated than the chunk needs.
+        let enc = zl.encode(zeros.clone()).unwrap();
+        let mut out = Vec::new();
+        let zlib = libdeflate_sys::libdeflate_zlib_decompress_ex;
+        let (_, n) = inflate(zlib, &enc, &mut out, 0, 200_000, Some(300_000)).unwrap();
+        assert_eq!((n, out.capacity()), (300_000, 300_000));
+
+        // Multi-stage pipeline: [bytes, numcodecs.shuffle, gzip, crc32c].
+        let meta = ChunkMeta {
+            data_type: DataType::Uint16,
+            shape: vec![16, 16],
+        };
+        let codecs: Vec<crate::metadata::CodecMetadata> = serde_json::from_value(json!([
+            { "name": "bytes", "configuration": { "endian": "little" } },
+            { "name": "numcodecs.shuffle", "configuration": { "elementsize": 2 } },
+            { "name": "gzip", "configuration": { "level": 5 } },
+            { "name": "crc32c" }
+        ]))
+        .unwrap();
+        let pipe = CodecPipeline::new(&meta, &codecs).unwrap();
+        let raw: Vec<u8> = (0u16..256).flat_map(u16::to_le_bytes).collect();
+        let encoded = pipe
+            .encode(
+                crate::codecs::RawChunk {
+                    data: Bytes::from(raw.clone()),
+                    shape: vec![16, 16],
+                    stride: vec![16, 1],
+                },
+                None,
+            )
+            .unwrap();
+        let mut scratch = Vec::new();
+        let (w0, wlen) = pipe
+            .decode_range_into(&encoded, 0, raw.len(), &mut scratch, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((w0, wlen), (0, raw.len()));
+        assert_eq!(&scratch[..wlen], raw.as_slice());
+    }
+
+    /// c-blosc takes whole chunks in `decode`, which verifies the checksum, so
+    /// the range path must decline them before looking at it.
+    #[cfg(feature = "native-blosc")]
+    #[test]
+    fn whole_blosc_declines_before_crc() {
+        use crate::codecs::{ChunkMeta, CodecPipeline, RawChunk};
+        use serde_json::json;
+        let meta = ChunkMeta {
+            data_type: crate::dtype::DataType::Uint16,
+            shape: vec![1024],
+        };
+        let codecs: Vec<crate::metadata::CodecMetadata> =
+            serde_json::from_value(json!([{ "name": "bytes", "configuration": { "endian": "little" } }, { "name": "blosc" }, { "name": "crc32c" }])).unwrap();
+        let pipe = CodecPipeline::new(&meta, &codecs).unwrap();
+        let chunk = RawChunk {
+            data: (0u16..1024).flat_map(u16::to_ne_bytes).collect(),
+            shape: vec![1024],
+            stride: vec![1],
+        };
+        let mut enc = pipe.encode(chunk, None).unwrap().to_vec();
+        *enc.last_mut().unwrap() ^= 1;
+        let mut out = Vec::new();
+        let mut range = |end| pipe.decode_range_into(&enc, 0, end, &mut out, None);
+        assert_eq!(range(2048).unwrap(), None);
+        assert!(range(2).is_err());
     }
 }

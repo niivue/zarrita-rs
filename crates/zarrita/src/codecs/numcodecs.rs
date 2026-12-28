@@ -166,6 +166,10 @@ impl BytesToBytesCodec for BloscCodec {
             src, byte_start, byte_end, align, out,
         ))
     }
+
+    fn decodes_whole_range(&self) -> bool {
+        !cfg!(feature = "native-blosc")
+    }
 }
 
 // ---------------------------------------------------------------- shuffle
@@ -205,6 +209,9 @@ impl BytesToBytesCodec for ShuffleCodec {
         let mut out = vec![0u8; b.len()];
         super::blosc_rs::unshuffle(self.elem, &b, &mut out);
         Ok(out.into())
+    }
+    fn shuffle_elem(&self) -> Option<usize> {
+        Some(self.elem)
     }
 }
 

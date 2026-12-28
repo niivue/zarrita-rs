@@ -192,3 +192,35 @@ describe('runCopy bounds validation', () => {
     expect(() => runCopy(dest, 0, src, 0, 12, 4, slicePlan)).toThrow(RangeError)
   })
 })
+
+describe('unaligned rows', () => {
+  it('copies uint16 rows that start off a 4-byte boundary', async () => {
+    const arr = await zarr.create(new Map(), {
+      shape: [6, 6, 6],
+      chunkShape: [4, 4, 4],
+      dtype: 'uint16',
+    })
+    const full = new Uint16Array(216)
+    for (let i = 0; i < full.length; i++) full[i] = i + 1
+    await zarr.set(arr, null, {
+      data: full,
+      shape: [6, 6, 6],
+      stride: [36, 6, 1],
+    })
+    const res = await zarr.get(arr, [
+      zarr.slice(1, 5),
+      zarr.slice(1, 5),
+      zarr.slice(1, 6),
+    ])
+    expect(res.shape).toStrictEqual([4, 4, 5])
+    for (let z = 0; z < 4; z++) {
+      for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 5; x++) {
+          expect(res.data[(z * 4 + y) * 5 + x]).toBe(
+            (z + 1) * 36 + (y + 1) * 6 + (x + 1) + 1,
+          )
+        }
+      }
+    }
+  })
+})

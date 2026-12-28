@@ -15,14 +15,21 @@ impl BytesToBytesCodec for Crc32cCodec {
         Ok(v.into())
     }
     fn decode(&self, b: Bytes) -> Result<Bytes> {
-        let n = b
-            .len()
-            .checked_sub(4)
-            .ok_or_else(|| Error::Corrupt("crc32c: chunk too short".into()))?;
-        let expected = u32::from_le_bytes(b[n..].try_into().unwrap());
-        if crc32c::crc32c(&b[..n]) != expected {
-            return Err(Error::Corrupt("crc32c checksum mismatch".into()));
-        }
+        let n = check(&b)?.len();
         Ok(b.slice(..n))
     }
+    fn strip(&self) -> Option<fn(&[u8]) -> Result<&[u8]>> {
+        Some(check)
+    }
+}
+
+/// `src` without its trailing checksum, which must match.
+fn check(src: &[u8]) -> Result<&[u8]> {
+    let (data, sum) = src
+        .split_last_chunk::<4>()
+        .ok_or_else(|| Error::Corrupt("crc32c: chunk too short".into()))?;
+    if crc32c::crc32c(data) != u32::from_le_bytes(*sum) {
+        return Err(Error::Corrupt("crc32c checksum mismatch".into()));
+    }
+    Ok(data)
 }
