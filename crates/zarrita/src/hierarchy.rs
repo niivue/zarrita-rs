@@ -221,6 +221,10 @@ impl<S> Array<S> {
     pub(crate) fn fill_bytes(&self) -> &[u8] {
         &self.fill
     }
+
+    pub(crate) fn pipeline(&self) -> &CodecPipeline {
+        &self.pipeline
+    }
 }
 
 impl<S: Readable> Array<S> {

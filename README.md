@@ -60,20 +60,20 @@ Measured with esbuild code splitting (as Vite/webpack apps get), gzip -9:
 | What a page downloads | zarrita.js | zarrita-rs |
 |---|---:|---:|
 | Library core | 14.3 KB | 20.5 KB |
-| Reading blosc data | + 204 KB (numcodecs blosc) | + 108 KB (`zarrita.wasm`, all codecs) |
-| Reading zstd data | + 242 KB (numcodecs zstd) | + 108 KB |
-| Reading standalone-lz4 data (legacy) | + 16 KB | + 108 KB (`zarrita.wasm`, shared) |
+| Reading blosc data | + 204 KB (numcodecs blosc) | + 98 KB (`zarrita.wasm`, all codecs) |
+| Reading zstd data | + 242 KB (numcodecs zstd) | + 98 KB |
+| Reading standalone-lz4 data (legacy) | + 16 KB | + 98 KB (`zarrita.wasm`, shared) |
 | Reading gzip/zlib data | + 0 (browser built-in) | + 0 by default (see `gzip` option) |
 | Uncompressed data | + 0 | + 0 (wasm is not loaded) |
 
-`zarrita.wasm` is 251 KB raw, 108 KB gzip, 91 KB brotli, and is fetched once
-and shared by all workers. It contains decoders only (zstd, zlib-rs, lz4_flex,
+`zarrita.wasm` is 227 KB raw, 98 KB gzip, 82 KB brotli, and is fetched once
+and shared by all workers. It contains decoders only (zstd, libdeflate, lz4_flex,
 pure-Rust Blosc with SIMD unshuffle and partial-block decompression).
 By default (`gzip: "auto"`), arrays compressed only with gzip or zlib use the
 browser's built-in decoder, as zarrita.js does, unless `zarrita.wasm` is
 already loaded because another array needed it; then they decode in wasm
 workers for free. `gzip: "wasm"` always uses wasm (about 1.8x faster decoding
-for a 108 KB download); `gzip: "native"` never does.
+for a 98 KB download); `gzip: "native"` never does.
 zarrita.js's codec modules stay in the package as fallbacks and are only
 fetched if the JS path is used.
 
@@ -102,7 +102,7 @@ import * as zarr from "@niivue/zarrita-rs/inline";
 ```
 
 Same API, but the wasm module is embedded in the JavaScript as base64 (in a
-lazily imported chunk, about 142 KB gzip), there is no worker pool, the code
+lazily imported chunk, about 128 KB gzip), there is no worker pool, the code
 never refers to its own URL, and there is no numcodecs fallback. blosc, zstd and
 lz4 stages that cannot take the whole-pipeline fast path (compressed string arrays,
 sharding indexes) still decode in wasm; writing blosc/zstd/lz4 is not
@@ -138,7 +138,7 @@ and `wasmUrl` to `configureWasm`.
 
 ```sh
 bun install
-bun run build:wasm  # needs wasm32-unknown-unknown + clang (zstd); uses wasm-opt (binaryen 132+) if installed
+bun run build:wasm  # needs wasm32-unknown-unknown + clang (zstd, libdeflate); uses wasm-opt (binaryen 132+) if installed
 bun run build       # packages the committed src/wasm/zarrita.wasm
 bun run test        # zarrita.js's own test suite, wasm-path tests, built-entry check
 bun run lint        # Biome and the wasm fingerprint
@@ -154,9 +154,13 @@ fails when the Rust sources changed without a rebuild. The wasm is not
 byte-identical across build hosts, so CI (`.github/workflows/rust.yml`) builds it
 from source and runs the tests against that build rather than diffing it.
 
+The C decoders compile against the headers in `crates/zarrita-rs/wasm-shim/`:
+minimal libc stand-ins, and `word64.h`, which gives libdeflate and zstd 64-bit
+bit buffers on wasm32.
+
 ## Status
 
-- All 764 zarrita.js 0.7.5 tests pass, plus 29 zarrita-rs tests (793 total).
+- All 764 zarrita.js 0.7.5 tests pass, plus 35 zarrita-rs tests (799 total).
 - Every fixture array, plus about 300 random slice/step/integer selections,
   reads identically to zarrita.js in all modes (main thread, workers, shared
   output on main thread and in workers).

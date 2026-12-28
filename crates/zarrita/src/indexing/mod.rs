@@ -125,6 +125,51 @@ fn alloc_out<T: Element>(indexer: &BasicIndexer) -> NdArray<T> {
     }
 }
 
+/// # Safety
+/// Every byte written by `mapping` into `dest..dest + dest_len` must be disjoint
+/// from any concurrent access on other threads.
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_and_copy_raw<S>(
+    arr: &Array<S>,
+    bytes: Option<bytes::Bytes>,
+    dest: *mut u8,
+    dest_len: usize,
+    out_stride: &[usize],
+    es: usize,
+    mapping: &[Projection],
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
+    let pipeline = arr.pipeline();
+    let mut fast = None;
+    if let (Some(b), Some(src_stride)) = (&bytes, pipeline.fixed_stride()) {
+        let Some(plan) = copy::CopyPlan::new(out_stride, src_stride, mapping) else {
+            return Ok(());
+        };
+        let (start, end) = plan.source_byte_span(es);
+        fast = pipeline
+            .decode_range_into(b, start, end, scratch, None)?
+            .map(|window| (plan, window));
+    }
+    let chunk;
+    let (plan, data, base) = match fast {
+        Some((plan, (base, len))) => (plan, &scratch[..len], base),
+        None => {
+            chunk = arr.decode_chunk(bytes, None)?;
+            let Some(plan) = copy::CopyPlan::new(out_stride, &chunk.stride, mapping) else {
+                return Ok(());
+            };
+            (plan, &chunk.data[..], 0)
+        }
+    };
+    let (start, end) = plan.source_byte_span(es);
+    if start < base || end > base + data.len() {
+        return Err(Error::Corrupt("decoded chunk is too short".into()));
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { plan.execute_raw(dest, dest_len, data, base, es) };
+    Ok(())
+}
+
 /// Read a selection into a new [`NdArray`] (TS `zarr.get`).
 ///
 /// Chunk requests run concurrently (up to `opts.concurrency`); decoding and
@@ -147,21 +192,24 @@ pub async fn get<T: Element, S: Readable>(
         })
         .buffer_unordered(opts.concurrency.max(1));
     let zero_fill = arr.fill_bytes().iter().all(|&b| b == 0);
+    let mut scratch = Vec::new();
     while let Some((p, bytes)) = results.try_next().await? {
         if bytes.is_none() && zero_fill {
             continue;
         }
-        let chunk = arr.decode_chunk(bytes, None)?;
-        copy::set_from_chunk(
-            dest,
-            0,
-            &out_stride,
-            &chunk.data,
-            0,
-            &chunk.stride,
-            es,
-            &p.mapping,
-        );
+        // SAFETY: `dest` is uniquely borrowed on this task.
+        unsafe {
+            decode_and_copy_raw(
+                arr,
+                bytes,
+                dest.as_mut_ptr(),
+                dest.len(),
+                &out_stride,
+                es,
+                &p.mapping,
+                &mut scratch,
+            )?;
+        }
     }
     Ok(out)
 }
@@ -190,36 +238,29 @@ pub async fn get_par<T: Element, S: Readable>(
     struct SyncPtr(*mut u8, usize);
     unsafe impl Sync for SyncPtr {}
     impl SyncPtr {
-        /// SAFETY: callers must only write disjoint regions.
-        #[allow(clippy::mut_from_ref)]
-        unsafe fn slice(&self) -> &mut [u8] {
-            unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
+        fn raw(&self) -> (*mut u8, usize) {
+            (self.0, self.1)
         }
     }
     let dest: &mut [u8] = bytemuck::cast_slice_mut(&mut out.data);
     let ptr = SyncPtr(dest.as_mut_ptr(), dest.len());
     let out_stride = &out.stride;
     let zero_fill = arr.fill_bytes().iter().all(|&b| b == 0);
-    fetched.into_par_iter().try_for_each(|(p, bytes)| {
-        if bytes.is_none() && zero_fill {
-            return Ok(());
-        }
-        let chunk = arr.decode_chunk(bytes, None)?;
-        // SAFETY: the indexer maps each chunk to a disjoint region of `out`, so
-        // concurrent writers never touch the same bytes.
-        let dest = unsafe { ptr.slice() };
-        copy::set_from_chunk(
-            dest,
-            0,
-            out_stride,
-            &chunk.data,
-            0,
-            &chunk.stride,
-            es,
-            &p.mapping,
-        );
-        Ok::<_, Error>(())
-    })?;
+    fetched
+        .into_par_iter()
+        .try_for_each_init(Vec::new, |scratch, (p, bytes)| {
+            if bytes.is_none() && zero_fill {
+                return Ok(());
+            }
+            let (dest_ptr, dest_len) = ptr.raw();
+            // SAFETY: the indexer maps each chunk to disjoint output elements, and
+            // `decode_and_copy_raw` writes only those disjoint spans via raw pointers.
+            unsafe {
+                decode_and_copy_raw(
+                    arr, bytes, dest_ptr, dest_len, out_stride, es, &p.mapping, scratch,
+                )
+            }
+        })?;
     Ok(out)
 }
 

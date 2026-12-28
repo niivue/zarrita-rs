@@ -46,6 +46,23 @@ export function planCopy(destStride, srcStride, projections) {
     }
     k++
   }
+  // Order axes from largest stride to smallest so F-order and transposed arrays
+  // put their stride-1 axis innermost (enabling dimension merging and memcpy).
+  for (let i = 1; i < lens.length; i++) {
+    const l = lens[i]
+    const ds = dsteps[i]
+    const ss = ssteps[i]
+    let j = i - 1
+    while (j >= 0 && (dsteps[j] < ds || (dsteps[j] === ds && ssteps[j] < ss))) {
+      lens[j + 1] = lens[j]
+      dsteps[j + 1] = dsteps[j]
+      ssteps[j + 1] = ssteps[j]
+      j--
+    }
+    lens[j + 1] = l
+    dsteps[j + 1] = ds
+    ssteps[j + 1] = ss
+  }
   for (let i = lens.length - 2; i >= 0; i--) {
     const j = i + 1
     if (
@@ -64,20 +81,49 @@ export function planCopy(destStride, srcStride, projections) {
 }
 
 const VIEWS = { 1: Uint8Array, 2: Uint16Array, 4: Uint32Array }
-// Below this contiguous row size (bytes), a 4x-unrolled Uint32Array loop beats
-// TypedArray.subarray() + TypedArray.set() on both V8 and JSC by 1.5-3.2x.
-const MAX_U32_ROW_BYTES = 1024
+// From this many words (any size), subarray() + set() beats a loop per row.
+const MIN_SET_WORDS = 64
 
-function copyU32Row(d32, dp, s32, sp, n32) {
-  const end4 = n32 & ~3
-  let k = 0
-  for (; k < end4; k += 4) {
-    d32[dp + k] = s32[sp + k]
-    d32[dp + k + 1] = s32[sp + k + 1]
-    d32[dp + k + 2] = s32[sp + k + 2]
-    d32[dp + k + 3] = s32[sp + k + 3]
+// Short contiguous rows as 32-bit words. A function of its own, only ever called
+// with Uint32Arrays: sharing the loop with other views makes its element
+// accesses polymorphic, which costs V8 a fifth of the throughput.
+function copyU32Rows(d, dpos, s, spos, count, lens, dw, sw) {
+  const last = lens.length - 2 // innermost of the outer dimensions
+  const rows = last < 0 ? 1 : lens[last]
+  const drow = last < 0 ? 0 : dw[last]
+  const srow = last < 0 ? 0 : sw[last]
+  const end8 = count & ~7
+  let outer = 1
+  for (let i = 0; i < last; i++) outer *= lens[i]
+  const idx = new Array(lens.length).fill(0)
+  for (let o = 0; o < outer; o++) {
+    for (
+      let r = 0, dp = dpos, sp = spos;
+      r < rows;
+      r++, dp += drow, sp += srow
+    ) {
+      let k = 0
+      for (; k < end8; k += 8) {
+        d[dp + k] = s[sp + k]
+        d[dp + k + 1] = s[sp + k + 1]
+        d[dp + k + 2] = s[sp + k + 2]
+        d[dp + k + 3] = s[sp + k + 3]
+        d[dp + k + 4] = s[sp + k + 4]
+        d[dp + k + 5] = s[sp + k + 5]
+        d[dp + k + 6] = s[sp + k + 6]
+        d[dp + k + 7] = s[sp + k + 7]
+      }
+      for (; k < count; k++) d[dp + k] = s[sp + k]
+    }
+    for (let dim = last - 1; dim >= 0; dim--) {
+      dpos += dw[dim]
+      spos += sw[dim]
+      if (++idx[dim] < lens[dim]) break
+      dpos -= dw[dim] * lens[dim]
+      spos -= sw[dim] * lens[dim]
+      idx[dim] = 0
+    }
   }
-  for (; k < n32; k++) d32[dp + k] = s32[sp + k]
 }
 
 /**
@@ -125,103 +171,32 @@ export function runCopy(
   }
 
   const inner = lens[n - 1]
-  const innerContiguous = dsteps[n - 1] === 1 && ssteps[n - 1] === 1
+  const contiguous = dsteps[n - 1] === 1 && ssteps[n - 1] === 1
   const rowBytes = inner * elemSize
 
-  // Fast path: contiguous inner rows of >= 16 bytes aligned to 4-byte words
-  // (e.g. 64^3/128^3 u8/u16 chunks) copy as 4x-unrolled Uint32Array without
-  // allocating a subarray per row.
-  if (
-    innerContiguous &&
-    rowBytes >= 16 &&
-    rowBytes < MAX_U32_ROW_BYTES &&
-    destByteOffset % 4 === 0 &&
-    srcByteOffset % 4 === 0 &&
-    (doff * elemSize) % 4 === 0 &&
-    (soff * elemSize) % 4 === 0 &&
-    rowBytes % 4 === 0
-  ) {
-    let stepsAligned = true
+  if (contiguous && rowBytes >= 16 && rowBytes < 256) {
+    const toWords = (elems) => (elems * elemSize) / 4
+    // Low bits of every offset, step and run: 0 when all are whole words.
+    let bits = destByteOffset | srcByteOffset | rowBytes
+    bits |= (doff * elemSize) | (soff * elemSize)
     for (let i = 0; i < n - 1; i++) {
-      if (
-        (dsteps[i] * elemSize) % 4 !== 0 ||
-        (ssteps[i] * elemSize) % 4 !== 0
-      ) {
-        stepsAligned = false
-        break
-      }
+      bits |= (dsteps[i] * elemSize) | (ssteps[i] * elemSize)
     }
-    if (stepsAligned) {
-      const d32 = new Uint32Array(
-        destBuf,
-        destByteOffset,
-        Math.floor((destBuf.byteLength - destByteOffset) / 4),
+    if ((bits & 3) === 0) {
+      copyU32Rows(
+        new Uint32Array(
+          destBuf,
+          destByteOffset,
+          Math.floor((destBuf.byteLength - destByteOffset) / 4),
+        ),
+        toWords(doff),
+        new Uint32Array(srcBuf, srcByteOffset, Math.floor(srcByteLength / 4)),
+        toWords(soff),
+        rowBytes / 4,
+        lens,
+        dsteps.map(toWords),
+        ssteps.map(toWords),
       )
-      const s32 = new Uint32Array(
-        srcBuf,
-        srcByteOffset,
-        Math.floor(srcByteLength / 4),
-      )
-      const rowU32 = rowBytes / 4
-      const dpBase = (doff * elemSize) / 4
-      const spBase = (soff * elemSize) / 4
-      if (n === 1) {
-        copyU32Row(d32, dpBase, s32, spBase, rowU32)
-        return
-      }
-      if (n === 2) {
-        const n0 = lens[0]
-        const ds0 = (dsteps[0] * elemSize) / 4
-        const ss0 = (ssteps[0] * elemSize) / 4
-        for (
-          let i = 0, dp = dpBase, sp = spBase;
-          i < n0;
-          i++, dp += ds0, sp += ss0
-        ) {
-          copyU32Row(d32, dp, s32, sp, rowU32)
-        }
-        return
-      }
-      if (n === 3) {
-        const n0 = lens[0]
-        const n1 = lens[1]
-        const ds0 = (dsteps[0] * elemSize) / 4
-        const ds1 = (dsteps[1] * elemSize) / 4
-        const ss0 = (ssteps[0] * elemSize) / 4
-        const ss1 = (ssteps[1] * elemSize) / 4
-        for (
-          let i = 0, dp0 = dpBase, sp0 = spBase;
-          i < n0;
-          i++, dp0 += ds0, sp0 += ss0
-        ) {
-          for (
-            let j = 0, dp1 = dp0, sp1 = sp0;
-            j < n1;
-            j++, dp1 += ds1, sp1 += ss1
-          ) {
-            copyU32Row(d32, dp1, s32, sp1, rowU32)
-          }
-        }
-        return
-      }
-      let outer = 1
-      for (let i = 0; i < n - 1; i++) outer *= lens[i]
-      const idx = new Array(n - 1).fill(0)
-      let dp = dpBase
-      let sp = spBase
-      for (let r = 0; r < outer; r++) {
-        copyU32Row(d32, dp, s32, sp, rowU32)
-        for (let dim = n - 2; dim >= 0; dim--) {
-          const ds = (dsteps[dim] * elemSize) / 4
-          const ss = (ssteps[dim] * elemSize) / 4
-          dp += ds
-          sp += ss
-          if (++idx[dim] < lens[dim]) break
-          dp -= ds * lens[dim]
-          sp -= ss * lens[dim]
-          idx[dim] = 0
-        }
-      }
       return
     }
   }
@@ -243,15 +218,11 @@ export function runCopy(
   const s = new View(srcBuf, srcByteOffset, Math.floor(srcByteLength / word))
   const di = dsteps[n - 1] * f
   const si = ssteps[n - 1] * f
-  const contiguous = di === f && si === f
   const runWords = inner * f
-  // Rows the u32 loop can't take (unaligned): set() wins from about 50 words,
-  // or 80-130 when the output is a SharedArrayBuffer.
-  const minSetWords = destBuf instanceof ArrayBuffer ? 64 : 128
-  const useSet = contiguous && runWords >= minSetWords
+  const useSet = contiguous && runWords >= MIN_SET_WORDS
   let outer = 1
   for (let i = 0; i < n - 1; i++) outer *= lens[i]
-  const idx = n > 1 ? new Array(n - 1).fill(0) : []
+  const idx = new Array(n).fill(0)
   let dpos = doff * f
   let spos = soff * f
   for (let r = 0; r < outer; r++) {

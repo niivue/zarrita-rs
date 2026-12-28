@@ -219,7 +219,22 @@ pub fn byteswap_inplace(buf: &mut [u8], elem_size: usize) {
             }
         }
         8 => {
-            for c in buf.chunks_exact_mut(8) {
+            #[allow(unused_mut)]
+            let mut off = 0;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::{i8x16_shuffle, v128, v128_load, v128_store};
+                while off + 16 <= buf.len() {
+                    let ptr = buf.as_mut_ptr().add(off) as *mut v128;
+                    let v = v128_load(ptr);
+                    v128_store(
+                        ptr,
+                        i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v, v),
+                    );
+                    off += 16;
+                }
+            }
+            for c in buf[off..].chunks_exact_mut(8) {
                 let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
                     .swap_bytes();
                 c.copy_from_slice(&v.to_ne_bytes());

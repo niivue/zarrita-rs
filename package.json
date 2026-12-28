@@ -10,7 +10,8 @@
     "src/",
     "README.md",
     "LICENSE",
-    "LICENSE-zarrita-js"
+    "LICENSE-zarrita-js",
+    "LICENSE-THIRD-PARTY"
   ],
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

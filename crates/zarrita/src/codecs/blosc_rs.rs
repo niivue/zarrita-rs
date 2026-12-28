@@ -266,8 +266,42 @@ fn interleave_u16(
     )
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn interleave_u32(
+    a: core::arch::wasm32::v128,
+    b: core::arch::wasm32::v128,
+) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+    use core::arch::wasm32::i8x16_shuffle;
+    (
+        i8x16_shuffle::<0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23>(a, b),
+        i8x16_shuffle::<8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31>(a, b),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn transpose_8x16(planes: [&[u8]; 8], offset: usize) -> [core::arch::wasm32::v128; 8] {
+    use core::arch::wasm32::{v128, v128_load};
+    let [v0, v1, v2, v3, v4, v5, v6, v7] =
+        planes.map(|p| unsafe { v128_load(p.as_ptr().add(offset) as *const v128) });
+    let (a0, a1) = interleave_u8(v0, v1);
+    let (a2, a3) = interleave_u8(v2, v3);
+    let (a4, a5) = interleave_u8(v4, v5);
+    let (a6, a7) = interleave_u8(v6, v7);
+    let (b0, b1) = interleave_u16(a0, a2);
+    let (b2, b3) = interleave_u16(a1, a3);
+    let (b4, b5) = interleave_u16(a4, a6);
+    let (b6, b7) = interleave_u16(a5, a7);
+    let (o0, o1) = interleave_u32(b0, b4);
+    let (o2, o3) = interleave_u32(b1, b5);
+    let (o4, o5) = interleave_u32(b2, b6);
+    let (o6, o7) = interleave_u32(b3, b7);
+    [o0, o1, o2, o3, o4, o5, o6, o7]
+}
+
 /// Byte unshuffle (c-blosc `unshuffle_generic`), with WASM SIMD128 paths for
-/// 2-byte and 4-byte elements.
+/// 2-, 4-, and 8-byte elements.
 pub(crate) fn unshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
     assert!(typesize > 0);
     assert!(dst.len() >= src.len());
@@ -334,15 +368,30 @@ pub(crate) fn unshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
         }
         8 => {
             let planes: [&[u8]; 8] = std::array::from_fn(|k| &src[k * n..(k + 1) * n]);
-            for (i, d) in dst[..body].chunks_exact_mut(8).enumerate() {
-                d[0] = planes[0][i];
-                d[1] = planes[1][i];
-                d[2] = planes[2][i];
-                d[3] = planes[3][i];
-                d[4] = planes[4][i];
-                d[5] = planes[5][i];
-                d[6] = planes[6][i];
-                d[7] = planes[7][i];
+            #[allow(unused_mut)]
+            let mut i = 0;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::{v128, v128_store};
+                while i + 16 <= n {
+                    let out = transpose_8x16(planes, i);
+                    let base = dst.as_mut_ptr().add(i * 8);
+                    for (k, &v) in out.iter().enumerate() {
+                        v128_store(base.add(k * 16) as *mut v128, v);
+                    }
+                    i += 16;
+                }
+            }
+            for (k, d) in dst[i * 8..body].chunks_exact_mut(8).enumerate() {
+                let idx = i + k;
+                d[0] = planes[0][idx];
+                d[1] = planes[1][idx];
+                d[2] = planes[2][idx];
+                d[3] = planes[3][idx];
+                d[4] = planes[4][idx];
+                d[5] = planes[5][idx];
+                d[6] = planes[6][idx];
+                d[7] = planes[7][idx];
             }
         }
         _ => {
@@ -361,13 +410,47 @@ fn bitunshuffle_fixed<const TS: usize>(src: &[u8], dst: &mut [u8], nrow: usize) 
     let p: [[&[u8]; 8]; TS] = std::array::from_fn(|j| {
         std::array::from_fn(|k| &src[(j * 8 + k) * nrow..(j * 8 + k + 1) * nrow])
     });
-    for (b, out) in dst[..nrow * 8 * TS].chunks_exact_mut(8 * TS).enumerate() {
+    #[allow(unused_mut)]
+    let mut b = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_shl};
+        // Process 16 bytes per bit-plane (128 elements) with contiguous SIMD loads.
+        while b + 16 <= nrow {
+            let mut lanes = [[0u8; 128]; TS];
+            for j in 0..TS {
+                // Each v128 holds 8 plane bytes for col 2*g in lanes 0..8
+                // and for col 2*g+1 in lanes 8..16.
+                let vecs = transpose_8x16(p[j], b);
+                for (g, mut v) in vecs.into_iter().enumerate() {
+                    for bit in (0..8).rev() {
+                        let m = i8x16_bitmask(v);
+                        lanes[j][g * 16 + bit] = m as u8;
+                        lanes[j][g * 16 + 8 + bit] = (m >> 8) as u8;
+                        v = i8x16_shl(v, 1);
+                    }
+                }
+            }
+            let out = &mut dst[b * 8 * TS..(b + 16) * 8 * TS];
+            if TS == 1 {
+                out.copy_from_slice(&lanes[0]);
+            } else {
+                for elem in 0..128 {
+                    for j in 0..TS {
+                        out[elem * TS + j] = lanes[j][elem];
+                    }
+                }
+            }
+            b += 16;
+        }
+    }
+    for (idx, out) in dst[b * 8 * TS..nrow * 8 * TS]
+        .chunks_exact_mut(8 * TS)
+        .enumerate()
+    {
+        let col = b + idx;
         let y: [[u8; 8]; TS] = std::array::from_fn(|j| {
-            transpose8(u64::from_le_bytes([
-                p[j][0][b], p[j][1][b], p[j][2][b], p[j][3][b], p[j][4][b], p[j][5][b], p[j][6][b],
-                p[j][7][b],
-            ]))
-            .to_le_bytes()
+            transpose8(u64::from_le_bytes(std::array::from_fn(|k| p[j][k][col]))).to_le_bytes()
         });
         for bit in 0..8 {
             for j in 0..TS {
@@ -474,11 +557,13 @@ fn blosclz_decompress(input: &[u8], out: &mut [u8]) -> Result<usize> {
             if back == 1 {
                 let v = out[r];
                 out[op..op + len].fill(v);
-            } else if back >= len {
-                out.copy_within(r..r + len, op);
             } else {
-                for i in 0..len {
-                    out[op + i] = out[r + i];
+                // Each pass can double the copy: what it wrote is a source too.
+                let mut done = 0;
+                while done < len {
+                    let step = (back + done).min(len - done);
+                    out.copy_within(r..r + step, op + done);
+                    done += step;
                 }
             }
             op += len;
