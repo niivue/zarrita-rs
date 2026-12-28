@@ -54,7 +54,7 @@ export async function get<
 >(
   arr: Array<D, Store>,
   selection: null | Sel,
-  opts: GetOptions,
+  opts: GetOptions<D>,
   setter: {
     prepare: Prepare<D, Arr>
     setScalar: SetScalar<D, Arr>
@@ -98,7 +98,12 @@ export async function get<
     opts.useSharedArrayBuffer ||
     (plan !== undefined && plan.elemSize > 0 && sharedOutputByDefault())
   let data: TypedArray<D>
-  if (sharedOutput) {
+  if (opts.out) {
+    data = opts.out.data
+    if (!(data instanceof context.TypedArray)) {
+      throw new TypeError(`zarrita: out does not hold ${arr.dtype}`)
+    }
+  } else if (sharedOutput) {
     const sample = new context.TypedArray(0)
     if (!('BYTES_PER_ELEMENT' in sample)) {
       console.warn(
@@ -115,7 +120,7 @@ export async function get<
   const out = setter.prepare(
     data,
     indexer.shape,
-    context.getStrides(indexer.shape, indexer.outputAxes),
+    opts.out?.stride ?? context.getStrides(indexer.shape, indexer.outputAxes),
   )
 
   const queue = opts.createQueue?.() ?? createQueue()
@@ -123,7 +128,9 @@ export async function get<
     ArrayBuffer.isView(out.data) && !(out.data instanceof DataView)
       ? out.data
       : undefined
-  const zeroFill = outView !== undefined && isZeroFill(context.fillValue)
+  // A new output is already zero; the caller's may not be.
+  const zeroFill =
+    !opts.out && outView !== undefined && isZeroFill(context.fillValue)
   const useDirect =
     plan !== undefined &&
     outView !== undefined &&
@@ -227,8 +234,11 @@ function fillChunk<D extends DataType>(context: {
 }): Chunk<D> {
   const size = context.chunkShape.reduce((a, b) => a * b, 1)
   const data = new context.TypedArray(size)
-  // @ts-expect-error: fillValue's union type collapses to never here
-  data.fill(context.fillValue)
+  // A null fill is zero, as the new array is; BigInt arrays refuse null.
+  if (context.fillValue !== null) {
+    // @ts-expect-error: fillValue's union type collapses to never here
+    data.fill(context.fillValue)
+  }
   return {
     data,
     shape: context.chunkShape,

@@ -661,3 +661,41 @@ describe('get v3', () => {
     expect(res.stride).toStrictEqual([1, 3, 9])
   })
 })
+
+describe('get into out', () => {
+  // c, y, x = 3 x 3 x 5; value = 100c + 10y + x. The chunk at y 2, x 4 is absent.
+  const value = (c: number, y: number, x: number) =>
+    y === 2 && x === 4 ? 0 : 100 * c + 10 * y + x
+  it.each([
+    ['one channel per chunk', [1, 2, 2]],
+    ['all channels per chunk', [3, 2, 2]],
+  ])('interleaves planar channels as RGBA: %s', async (_, chunks) => {
+    const arr = await zarr.create(new Map(), {
+      shape: [3, 3, 5],
+      chunkShape: chunks,
+      dtype: 'uint8',
+      fillValue: 0,
+    })
+    const [h, w] = [3, 5]
+    const planar = new Uint8Array(3 * h * w)
+    for (let i = 0; i < planar.length; i++)
+      planar[i] = value(Math.floor(i / 15), Math.floor(i / 5) % 3, i % 5)
+    await zarr.set(arr, null, {
+      data: planar,
+      shape: [3, h, w],
+      stride: [h * w, w, 1],
+    })
+    for (let c = 0; c < 3; c += chunks[0])
+      (arr.store as Map<string, Uint8Array>).delete(`/c/${c / chunks[0]}/1/2`)
+    const data = new Uint8Array(4 * h * w).fill(255)
+    const got = await get(arr, null, {
+      out: { data, stride: [1, 4 * w, 4] },
+    })
+    expect(got.data).toBe(data)
+    const want: number[] = []
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++)
+        want.push(value(0, y, x), value(1, y, x), value(2, y, x), 255)
+    expect(Array.from(data)).toEqual(want)
+  })
+})

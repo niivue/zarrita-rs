@@ -77,6 +77,14 @@ export function planCopy(destStride, srcStride, projections) {
       ssteps.splice(j, 1)
     }
   }
+  // Loop over the longer of the two inner axes: three channels of an image as an
+  // inner run would pay the outer loop's cost per pixel. Contiguous runs stay:
+  // they copy as words. Not in the Rust mirror (copy.rs).
+  const n = lens.length
+  const contiguous = dsteps[n - 1] === 1 && ssteps[n - 1] === 1
+  if (n > 1 && !contiguous && lens[n - 1] < 8 && lens[n - 2] > lens[n - 1]) {
+    for (const a of [lens, dsteps, ssteps]) a.push(...a.splice(n - 2, 1))
+  }
   return { empty: false, doff, soff, lens, dsteps, ssteps }
 }
 

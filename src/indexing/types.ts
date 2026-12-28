@@ -52,7 +52,16 @@ export type Options = {
   opts?: { signal?: AbortSignal }
 }
 
-export type GetOptions = Options
+export type GetOptions<D extends DataType = DataType> = Options & {
+  /**
+   * zarrita-rs: decode into this array instead of a new one, with a stride (in
+   * elements) per output dimension: e.g. channels c of [c, y, x] interleaved as
+   * RGBA with `[1, 4 * width, 4]`. Elements between the strides are kept.
+   * Do not reuse `data` after a rejected read: other chunks may still land.
+   * `data` may be shared itself; `useSharedArrayBuffer` is then ignored.
+   */
+  out?: { data: TypedArray<D>; stride: number[] }
+}
 
 export type SetOptions = Options
 

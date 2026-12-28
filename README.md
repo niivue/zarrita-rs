@@ -9,12 +9,13 @@ decodes chunks with Rust compiled to WebAssembly, in a pool of Web Workers
 + import * as zarr from "@niivue/zarrita-rs";
 ```
 
-Or keep your imports and alias the package: `"zarrita": "npm:@niivue/zarrita-rs@^0.7.5-rc.1"`.
+Or keep your imports and alias the package: `"zarrita": "npm:@niivue/zarrita-rs@^0.7.5-rc.4"`.
 
 ## How it works
 
 The public API, types, stores and store extensions are zarrita.js 0.7.5's own
-code, with targeted performance improvements:
+code, plus [`out`](#decode-into-your-own-array) and the [extra API](#extra-api),
+with targeted performance improvements:
 
 1. **Chunk decoding.** When an array's codec chain contains a compressor the
    wasm core supports (gzip, zlib, zstd, lz4 or blosc, optionally with
@@ -52,6 +53,20 @@ decoding or copying for chunks of 64 KiB or more. This happens when:
 Results then have `data.buffer instanceof SharedArrayBuffer`. Typed arrays
 over shared memory work with WebGL/WebGPU uploads and most APIs, but a few
 (for example `TextDecoder.decode`) reject them, which is why it is opt-in.
+
+### Decode into your own array
+
+`zarr.get(arr, sel, { out: { data, stride } })` writes into `data`, with one
+stride (in elements) per output dimension, instead of allocating. Three uint8
+channels stored `[c, y, x]` decode straight to RGBA, with no interleaving pass:
+
+```js
+const rgba = new Uint8ClampedArray(width * height * 4).fill(255)
+const data = new Uint8Array(rgba.buffer)
+await zarr.get(arr, [zarr.slice(3), y, x], { out: { data, stride: [1, 4 * width, 4] } })
+```
+
+After a rejected read, do not reuse `data`: other chunks may still be written.
 
 ## Download size
 
@@ -160,7 +175,7 @@ bit buffers on wasm32.
 
 ## Status
 
-- All 764 zarrita.js 0.7.5 tests pass, plus 35 zarrita-rs tests (799 total).
+- All 764 zarrita.js 0.7.5 tests pass, plus 37 zarrita-rs tests (801 total).
 - Every fixture array, plus about 300 random slice/step/integer selections,
   reads identically to zarrita.js in all modes (main thread, workers, shared
   output on main thread and in workers).

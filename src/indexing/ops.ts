@@ -149,7 +149,7 @@ export async function get<
 >(
   arr: Array<D, Store>,
   selection: Sel | null = null,
-  opts: GetOptions = {},
+  opts: GetOptions<D> = {},
 ): Promise<
   null extends Sel[number]
     ? Chunk<D>
